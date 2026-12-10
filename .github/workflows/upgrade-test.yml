@@ -1,5 +1,9 @@
 name: Version Upgrade Test Framework
-on: [push, pull_request]
+on:
+  push:
+    branches:
+      - t7318-*
+  pull_request:
 
 jobs:
   generate-version-upgrade-tests:
