@@ -4,6 +4,7 @@ on:
     branches:
       - BABEL_*_DEV
       - BABEL_*_STABLE
+      - t7318-*
   pull_request:
 
 concurrency:
