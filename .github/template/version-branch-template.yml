@@ -119,8 +119,8 @@
   engine_branch: BABEL_3_14_STABLE__PG_15_18
   extension_branch: BABEL_3_14_STABLE
 '15.19':
-  engine_branch: BABEL_3_15_STABLE__PG_15_19
-  extension_branch: BABEL_3_15_STABLE
+  engine_branch: BABEL_3_16_STABLE__PG_15_20
+  extension_branch: BABEL_3_16_STABLE-attoptions-by-name
 '15.20':
   engine_branch: BABEL_3_16_STABLE__PG_15_20
   extension_branch: BABEL_3_16_STABLE
