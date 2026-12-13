@@ -60,7 +60,7 @@ runs:
           export inputFilesPath=upgrade/singledb/verification_cleanup
         fi
 
-        mvn -B -ntp test
+        ~/dbg/bin/run.sh verify-mvn-$((DBGN+=1)) mvn -B -ntp test
         export inputFilesPath=input
 
         # Skip test BABEL-404 for previous versions while testing dump/restore since it specifies
@@ -91,7 +91,7 @@ runs:
         fi
         
         export scheduleFile=upgrade/$base_dir/schedule
-        mvn -B -ntp test
+        ~/dbg/bin/run.sh verify-mvn-$((DBGN+=1)) mvn -B -ntp test
       shell: bash
 
     - name: Cleanup babelfish database

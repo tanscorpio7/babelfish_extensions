@@ -45,6 +45,16 @@ inputs:
 runs:
   using: "composite"
   steps:
+    - name: DBG start step 8 watchdog
+      if: always()
+      run: |
+        mkdir -p ~/dbg/bin ~/dbg/out ~/dbg/dumpfiles
+        cp $GITHUB_WORKSPACE/.github/scripts/dbg/*.sh ~/dbg/bin/ && chmod +x ~/dbg/bin/*.sh
+        date -u +%s > ~/dbg/step8-start.epoch
+        echo "$(date -u +%FT%TZ) STEP8 start" >> ~/dbg/timeline.txt
+        nohup setsid bash ~/dbg/bin/watchdog.sh > ~/dbg/watchdog.log 2>&1 < /dev/null &
+      shell: bash
+
     - name: Setup latest version
       id: setup-new-version
       if: always()
@@ -84,20 +94,20 @@ runs:
         fi
         export DUMP_OPTS="$DUMP_OPTS --format=${{ inputs.dump_format }}"
         echo "pg_dump version = "
-        $DUMP_RESTORE_UTILS_PATH/pg_dump -V
+        ~/dbg/bin/run.sh n$((DBGN+=1))-pg_dump $DUMP_RESTORE_UTILS_PATH/pg_dump -V
 
         if [[ ${{ inputs.database_level }} == false ]];then
           echo "Starting to dump whole Babelfish physical database"
           if [[ '${{ inputs.type }}' == 'full' ]];then
             # Perform the complete dump
-            $DUMP_RESTORE_UTILS_PATH/pg_dumpall -h localhost --database babelfish_db --username jdbc_user --roles-only --quote-all-identifiers --no-role-passwords -f pg_dump_globals.sql > ~/upgrade/error.log
-            $DUMP_RESTORE_UTILS_PATH/pg_dump -h localhost --username jdbc_user $DUMP_OPTS --quote-all-identifiers --file="pg_dump.archive" --dbname=babelfish_db > ~/upgrade/error.log
+            ~/dbg/bin/run.sh n$((DBGN+=1))-pg_dumpall $DUMP_RESTORE_UTILS_PATH/pg_dumpall -h localhost --database babelfish_db --username jdbc_user --roles-only --quote-all-identifiers --no-role-passwords -f pg_dump_globals.sql
+            ~/dbg/bin/run.sh n$((DBGN+=1))-pg_dump $DUMP_RESTORE_UTILS_PATH/pg_dump -h localhost --username jdbc_user $DUMP_OPTS --quote-all-identifiers --file="pg_dump.archive" --dbname=babelfish_db
           else
             # First perform the schema-only dump and then perform the data-only dump to produce a complete dump
-            $DUMP_RESTORE_UTILS_PATH/pg_dumpall -h localhost --database babelfish_db --username jdbc_user --roles-only --quote-all-identifiers --schema-only --no-role-passwords -f pg_dump_globals_so.sql > ~/upgrade/error.log
-            $DUMP_RESTORE_UTILS_PATH/pg_dump -h localhost --username jdbc_user $DUMP_OPTS --quote-all-identifiers --schema-only --file="pg_dump_so.archive" --dbname=babelfish_db > ~/upgrade/error.log
+            ~/dbg/bin/run.sh n$((DBGN+=1))-pg_dumpall $DUMP_RESTORE_UTILS_PATH/pg_dumpall -h localhost --database babelfish_db --username jdbc_user --roles-only --quote-all-identifiers --schema-only --no-role-passwords -f pg_dump_globals_so.sql
+            ~/dbg/bin/run.sh n$((DBGN+=1))-pg_dump $DUMP_RESTORE_UTILS_PATH/pg_dump -h localhost --username jdbc_user $DUMP_OPTS --quote-all-identifiers --schema-only --file="pg_dump_so.archive" --dbname=babelfish_db
 
-            $DUMP_RESTORE_UTILS_PATH/pg_dump -h localhost --username jdbc_user $DUMP_OPTS --quote-all-identifiers --data-only --file="pg_dump_do.archive" --dbname=babelfish_db > ~/upgrade/error.log
+            ~/dbg/bin/run.sh n$((DBGN+=1))-pg_dump $DUMP_RESTORE_UTILS_PATH/pg_dump -h localhost --username jdbc_user $DUMP_OPTS --quote-all-identifiers --data-only --file="pg_dump_do.archive" --dbname=babelfish_db
           fi
         else
           echo "Starting to dump all the Babelfish logical databases"
@@ -108,28 +118,28 @@ runs:
                 pg_has_role(rolname, 'securityadmin', 'member') AS is_securityadmin_member \
                 FROM sys.babelfish_authid_login_ext \
                 WHERE rolname NOT IN ('jdbc_user', 'sysadmin', 'bbf_role_admin', 'test@ABC');"
-          ~/${{ inputs.pg_new_dir }}/bin/psql -v ON_ERROR_STOP=1 -h localhost -d babelfish_db -U jdbc_user -c "$query" > ~/upgrade/logins_file.txt
+          DBG_STDOUT=$HOME/upgrade/logins_file.txt ~/dbg/bin/run.sh n$((DBGN+=1))-psql ~/${{ inputs.pg_new_dir }}/bin/psql -v ON_ERROR_STOP=1 -h localhost -d babelfish_db -U jdbc_user -c "$query"
 
           # Get the list of Babelfish user and login mapping in a file
           query="SELECT u.orig_username, l.orig_loginname, database_name \
                 FROM sys.babelfish_authid_user_ext u INNER JOIN sys.babelfish_authid_login_ext l \
                 ON u.login_name = l.rolname WHERE u.login_name != '' ORDER BY orig_username;"
-          ~/${{ inputs.pg_new_dir }}/bin/psql -v ON_ERROR_STOP=1 -h localhost -d babelfish_db -U jdbc_user -c "$query" > ~/upgrade/users_file.txt
+          DBG_STDOUT=$HOME/upgrade/users_file.txt ~/dbg/bin/run.sh n$((DBGN+=1))-psql ~/${{ inputs.pg_new_dir }}/bin/psql -v ON_ERROR_STOP=1 -h localhost -d babelfish_db -U jdbc_user -c "$query"
 
           # Get the list of domain mappings in a file
           query="SELECT netbios_domain_name, fq_domain_name FROM sys.babelfish_domain_mapping;"
-          ~/${{ inputs.pg_new_dir }}/bin/psql -v ON_ERROR_STOP=1 -h localhost -d babelfish_db -U jdbc_user -c "$query" > ~/upgrade/domains_file.txt
+          DBG_STDOUT=$HOME/upgrade/domains_file.txt ~/dbg/bin/run.sh n$((DBGN+=1))-psql ~/${{ inputs.pg_new_dir }}/bin/psql -v ON_ERROR_STOP=1 -h localhost -d babelfish_db -U jdbc_user -c "$query"
 
           # Get the list of all foreign servers in a file
           query="SELECT fs.srvname, fs.srvoptions, um.umoptions, so.query_timeout, so.connect_timeout \
                 FROM pg_foreign_server fs \
                 INNER JOIN sys.babelfish_server_options so ON fs.srvname = so.servername \
                 LEFT JOIN pg_user_mappings um ON fs.srvname = um.srvname;"
-          ~/${{ inputs.pg_new_dir }}/bin/psql -v ON_ERROR_STOP=1 -h localhost -d babelfish_db -U jdbc_user -c "$query" > ~/upgrade/servers_file.txt
+          DBG_STDOUT=$HOME/upgrade/servers_file.txt ~/dbg/bin/run.sh n$((DBGN+=1))-psql ~/${{ inputs.pg_new_dir }}/bin/psql -v ON_ERROR_STOP=1 -h localhost -d babelfish_db -U jdbc_user -c "$query"
 
           # Get the list of all the Babelfish logical datababses in a file
           query="SELECT name FROM sys.babelfish_sysdatabases ORDER BY name DESC;"
-          ~/${{ inputs.pg_new_dir }}/bin/psql -v ON_ERROR_STOP=1 -h localhost -d babelfish_db -U jdbc_user -c "$query" > ~/upgrade/databases_file.txt
+          DBG_STDOUT=$HOME/upgrade/databases_file.txt ~/dbg/bin/run.sh n$((DBGN+=1))-psql ~/${{ inputs.pg_new_dir }}/bin/psql -v ON_ERROR_STOP=1 -h localhost -d babelfish_db -U jdbc_user -c "$query"
 
           # Loop through the list of all the Babelfish logical database and dump them one by one.
           while IFS= read -r db; do
@@ -137,60 +147,69 @@ runs:
             db_trimmed="$(echo "${db}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
             if [[ '${{ inputs.type }}' == 'full' ]];then
               # Perform the complete dump
-              $DUMP_RESTORE_UTILS_PATH/pg_dumpall -h localhost --database babelfish_db --username jdbc_user --roles-only --quote-all-identifiers --no-role-passwords --bbf-database-name="$db_trimmed" -f pg_dump_globals_"$db_trimmed".sql > ~/upgrade/error.log
-              $DUMP_RESTORE_UTILS_PATH/pg_dump -h localhost --username jdbc_user $DUMP_OPTS --quote-all-identifiers --bbf-database-name="$db_trimmed" --file=pg_dump_"$db_trimmed".archive --dbname=babelfish_db > ~/upgrade/error.log
+              ~/dbg/bin/run.sh n$((DBGN+=1))-pg_dumpall $DUMP_RESTORE_UTILS_PATH/pg_dumpall -h localhost --database babelfish_db --username jdbc_user --roles-only --quote-all-identifiers --no-role-passwords --bbf-database-name="$db_trimmed" -f pg_dump_globals_"$db_trimmed".sql
+              ~/dbg/bin/run.sh n$((DBGN+=1))-pg_dump $DUMP_RESTORE_UTILS_PATH/pg_dump -h localhost --username jdbc_user $DUMP_OPTS --quote-all-identifiers --bbf-database-name="$db_trimmed" --file=pg_dump_"$db_trimmed".archive --dbname=babelfish_db
             else
               # First perform the schema-only dump and then perform the data-only dump to produce a complete dump
-              $DUMP_RESTORE_UTILS_PATH/pg_dumpall -h localhost --database babelfish_db --username jdbc_user --roles-only --quote-all-identifiers --schema-only --no-role-passwords --bbf-database-name="$db_trimmed" -f pg_dump_globals_"$db_trimmed"_so.sql > ~/upgrade/error.log
-             $DUMP_RESTORE_UTILS_PATH/pg_dump -h localhost --username jdbc_user $DUMP_OPTS --quote-all-identifiers --schema-only --bbf-database-name="$db_trimmed" --file=pg_dump_"$db_trimmed"_so.archive --dbname=babelfish_db > ~/upgrade/error.log
+              ~/dbg/bin/run.sh n$((DBGN+=1))-pg_dumpall $DUMP_RESTORE_UTILS_PATH/pg_dumpall -h localhost --database babelfish_db --username jdbc_user --roles-only --quote-all-identifiers --schema-only --no-role-passwords --bbf-database-name="$db_trimmed" -f pg_dump_globals_"$db_trimmed"_so.sql
+             ~/dbg/bin/run.sh n$((DBGN+=1))-pg_dump $DUMP_RESTORE_UTILS_PATH/pg_dump -h localhost --username jdbc_user $DUMP_OPTS --quote-all-identifiers --schema-only --bbf-database-name="$db_trimmed" --file=pg_dump_"$db_trimmed"_so.archive --dbname=babelfish_db
 
-              $DUMP_RESTORE_UTILS_PATH/pg_dump -h localhost --username jdbc_user $DUMP_OPTS --quote-all-identifiers --data-only --bbf-database-name="$db_trimmed" --file=pg_dump_"$db_trimmed"_do.archive --dbname=babelfish_db > ~/upgrade/error.log
+              ~/dbg/bin/run.sh n$((DBGN+=1))-pg_dump $DUMP_RESTORE_UTILS_PATH/pg_dump -h localhost --username jdbc_user $DUMP_OPTS --quote-all-identifiers --data-only --bbf-database-name="$db_trimmed" --file=pg_dump_"$db_trimmed"_do.archive --dbname=babelfish_db
             fi
           done < <(tail -n +3 ~/upgrade/databases_file.txt | head -n -2)
 
           # Also dump the objects in PUBLIC schema.
-          $DUMP_RESTORE_UTILS_PATH/pg_dump -h localhost --username jdbc_user --quote-all-identifiers --schema=public --schema-only --file=pg_dump_public.sql --dbname=babelfish_db > ~/upgrade/error_public_schema.log
+          ~/dbg/bin/run.sh n$((DBGN+=1))-pg_dump $DUMP_RESTORE_UTILS_PATH/pg_dump -h localhost --username jdbc_user --quote-all-identifiers --schema=public --schema-only --file=pg_dump_public.sql --dbname=babelfish_db
         fi
 
+        cp ~/upgrade/dump/*.sql ~/dbg/dumpfiles/ 2>/dev/null || true
+        ls -l ~/upgrade/dump > ~/dbg/dumpfiles/ls.txt
         # Stop old server and start the new.
-        ~/${{ inputs.pg_old_dir }}/bin/pg_ctl -c -D ~/${{ inputs.pg_old_dir }}/data stop
-        ~/${{ inputs.pg_new_dir }}/bin/pg_ctl -c -D ~/${{ inputs.pg_new_dir }}/data -l ~/${{ inputs.pg_new_dir }}/data/logfile start
+        ~/dbg/bin/run.sh n$((DBGN+=1))-pg_ctl ~/${{ inputs.pg_old_dir }}/bin/pg_ctl -c -D ~/${{ inputs.pg_old_dir }}/data stop
+        # CI-only debug: slow statements, lock waits and full query text on the target
+        {
+          echo "log_min_duration_statement = 1000"
+          echo "log_lock_waits = on"
+          echo "track_activity_query_size = 32768"
+          echo "log_line_prefix = '%m [%p] %u@%d/%a '"
+        } >> ~/${{ inputs.pg_new_dir }}/data/postgresql.conf
+        ~/dbg/bin/run.sh n$((DBGN+=1))-pg_ctl ~/${{ inputs.pg_new_dir }}/bin/pg_ctl -c -D ~/${{ inputs.pg_new_dir }}/data -l ~/${{ inputs.pg_new_dir }}/data/logfile start
         cd ~/work/babelfish_extensions/babelfish_extensions/
         echo 'Database dump complete.'
 
         # Create and initialise Babelfish extensions in the new server to perform restore.
-        sudo ~/${{ inputs.pg_new_dir }}/bin/psql -v ON_ERROR_STOP=1 -d postgres -U runner -v user="jdbc_user" -v db="babelfish_db" -v migration_mode=${{inputs.migration_mode}} -v tsql_port="1433" -f .github/scripts/create_extension.sql
+        ~/dbg/bin/run.sh n$((DBGN+=1))-psql sudo ~/${{ inputs.pg_new_dir }}/bin/psql -v ON_ERROR_STOP=1 -d postgres -U runner -v user="jdbc_user" -v db="babelfish_db" -v migration_mode=${{inputs.migration_mode}} -v tsql_port="1433" -f .github/scripts/create_extension.sql
 
         # Increase max_locks_per_transaction to 128 BEFORE restore to prevent out of shared memory errors
         echo 'Setting max_locks_per_transaction to 128 before restore...'
-        sudo PGPASSWORD=12345678 ~/${{ inputs.pg_new_dir }}/bin/psql -v ON_ERROR_STOP=1 -h localhost -d babelfish_db -U jdbc_user -c "ALTER SYSTEM SET max_locks_per_transaction = 128;"
+        ~/dbg/bin/run.sh n$((DBGN+=1))-psql sudo PGPASSWORD=12345678 ~/${{ inputs.pg_new_dir }}/bin/psql -v ON_ERROR_STOP=1 -h localhost -d babelfish_db -U jdbc_user -c "ALTER SYSTEM SET max_locks_per_transaction = 128;"
         
         # Restart PostgreSQL server to apply the change (max_locks_per_transaction requires restart)
-        ~/${{ inputs.pg_new_dir }}/bin/pg_ctl -c -D ~/${{ inputs.pg_new_dir }}/data stop
-        ~/${{ inputs.pg_new_dir }}/bin/pg_ctl -c -D ~/${{ inputs.pg_new_dir }}/data -l ~/${{ inputs.pg_new_dir }}/data/logfile start
+        ~/dbg/bin/run.sh n$((DBGN+=1))-pg_ctl ~/${{ inputs.pg_new_dir }}/bin/pg_ctl -c -D ~/${{ inputs.pg_new_dir }}/data stop
+        ~/dbg/bin/run.sh n$((DBGN+=1))-pg_ctl ~/${{ inputs.pg_new_dir }}/bin/pg_ctl -c -D ~/${{ inputs.pg_new_dir }}/data -l ~/${{ inputs.pg_new_dir }}/data/logfile start
         echo 'max_locks_per_transaction set to 128 and server restarted. Ready for restore.'
 
         if [[ ${{ inputs.database_level }} == false ]];then
           echo "Starting to restore whole Babelfish physical database"
           if [[ '${{ inputs.type }}' == 'full' ]];then
             echo 'Restoring from pg_dumpall'
-            sudo PGPASSWORD=12345678 $DUMP_RESTORE_UTILS_PATH/psql -v ON_ERROR_STOP=1 -h localhost -d babelfish_db -U jdbc_user --single-transaction -f ~/upgrade/dump/pg_dump_globals.sql > ~/upgrade/error.log
+            ~/dbg/bin/run.sh n$((DBGN+=1))-psql sudo PGPASSWORD=12345678 $DUMP_RESTORE_UTILS_PATH/psql -v ON_ERROR_STOP=1 -h localhost -d babelfish_db -U jdbc_user --single-transaction -f ~/upgrade/dump/pg_dump_globals.sql
             echo 'Restoring from pg_dump'
             if [[ '${{ inputs.dump_format }}' == 'plain' ]];then
-              sudo PGPASSWORD=12345678 $DUMP_RESTORE_UTILS_PATH/psql -v ON_ERROR_STOP=1 -h localhost -d babelfish_db -U jdbc_user --single-transaction -f ~/upgrade/dump/pg_dump.archive > ~/upgrade/error.log
+              ~/dbg/bin/run.sh n$((DBGN+=1))-psql sudo PGPASSWORD=12345678 $DUMP_RESTORE_UTILS_PATH/psql -v ON_ERROR_STOP=1 -h localhost -d babelfish_db -U jdbc_user --single-transaction -f ~/upgrade/dump/pg_dump.archive
             else
-              $DUMP_RESTORE_UTILS_PATH/pg_restore -h localhost -d babelfish_db -U jdbc_user --single-transaction ~/upgrade/dump/pg_dump.archive > ~/upgrade/error.log
+              ~/dbg/bin/run.sh n$((DBGN+=1))-pg_restore $DUMP_RESTORE_UTILS_PATH/pg_restore -h localhost -d babelfish_db -U jdbc_user --single-transaction ~/upgrade/dump/pg_dump.archive
             fi
           else
             echo 'Restoring from pg_dumpall'
-            sudo PGPASSWORD=12345678 $DUMP_RESTORE_UTILS_PATH/psql -v ON_ERROR_STOP=1 -h localhost -d babelfish_db -U jdbc_user --single-transaction -f ~/upgrade/dump/pg_dump_globals_so.sql > ~/upgrade/error.log
+            ~/dbg/bin/run.sh n$((DBGN+=1))-psql sudo PGPASSWORD=12345678 $DUMP_RESTORE_UTILS_PATH/psql -v ON_ERROR_STOP=1 -h localhost -d babelfish_db -U jdbc_user --single-transaction -f ~/upgrade/dump/pg_dump_globals_so.sql
             echo 'Restoring from pg_dump'
             if [[ '${{ inputs.dump_format }}' == 'plain' ]];then
-              sudo PGPASSWORD=12345678 $DUMP_RESTORE_UTILS_PATH/psql -v ON_ERROR_STOP=1 -h localhost -d babelfish_db -U jdbc_user --single-transaction -f ~/upgrade/dump/pg_dump_so.archive > ~/upgrade/error.log
-              sudo PGPASSWORD=12345678 $DUMP_RESTORE_UTILS_PATH/psql -v ON_ERROR_STOP=1 -h localhost -d babelfish_db -U jdbc_user --single-transaction -f ~/upgrade/dump/pg_dump_do.archive > ~/upgrade/error.log
+              ~/dbg/bin/run.sh n$((DBGN+=1))-psql sudo PGPASSWORD=12345678 $DUMP_RESTORE_UTILS_PATH/psql -v ON_ERROR_STOP=1 -h localhost -d babelfish_db -U jdbc_user --single-transaction -f ~/upgrade/dump/pg_dump_so.archive
+              ~/dbg/bin/run.sh n$((DBGN+=1))-psql sudo PGPASSWORD=12345678 $DUMP_RESTORE_UTILS_PATH/psql -v ON_ERROR_STOP=1 -h localhost -d babelfish_db -U jdbc_user --single-transaction -f ~/upgrade/dump/pg_dump_do.archive
             else
-              $DUMP_RESTORE_UTILS_PATH/pg_restore -h localhost -d babelfish_db -U jdbc_user --single-transaction ~/upgrade/dump/pg_dump_so.archive > ~/upgrade/error.log
-              $DUMP_RESTORE_UTILS_PATH/pg_restore -h localhost -d babelfish_db -U jdbc_user --single-transaction ~/upgrade/dump/pg_dump_do.archive > ~/upgrade/error.log
+              ~/dbg/bin/run.sh n$((DBGN+=1))-pg_restore $DUMP_RESTORE_UTILS_PATH/pg_restore -h localhost -d babelfish_db -U jdbc_user --single-transaction ~/upgrade/dump/pg_dump_so.archive
+              ~/dbg/bin/run.sh n$((DBGN+=1))-pg_restore $DUMP_RESTORE_UTILS_PATH/pg_restore -h localhost -d babelfish_db -U jdbc_user --single-transaction ~/upgrade/dump/pg_dump_do.archive
             fi
           fi
         else
@@ -201,41 +220,41 @@ runs:
             db_trimmed="$(echo -e "${db}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
             echo "Restoring $db_trimmed"
             if [[ '${{ inputs.type }}' == 'full' ]];then
-              sudo PGPASSWORD=12345678 $DUMP_RESTORE_UTILS_PATH/psql -v ON_ERROR_STOP=1 -h localhost -d babelfish_db -U jdbc_user --single-transaction -f ~/upgrade/dump/pg_dump_globals_"$db_trimmed".sql > ~/upgrade/error.log
+              ~/dbg/bin/run.sh n$((DBGN+=1))-psql sudo PGPASSWORD=12345678 $DUMP_RESTORE_UTILS_PATH/psql -v ON_ERROR_STOP=1 -h localhost -d babelfish_db -U jdbc_user --single-transaction -f ~/upgrade/dump/pg_dump_globals_"$db_trimmed".sql
               if [[ '${{ inputs.dump_format }}' == 'plain' ]];then
-                sudo PGPASSWORD=12345678 $DUMP_RESTORE_UTILS_PATH/psql -v ON_ERROR_STOP=1 -h localhost -d babelfish_db -U jdbc_user --single-transaction -f ~/upgrade/dump/pg_dump_"$db_trimmed".archive > ~/upgrade/error.log
+                ~/dbg/bin/run.sh n$((DBGN+=1))-psql sudo PGPASSWORD=12345678 $DUMP_RESTORE_UTILS_PATH/psql -v ON_ERROR_STOP=1 -h localhost -d babelfish_db -U jdbc_user --single-transaction -f ~/upgrade/dump/pg_dump_"$db_trimmed".archive
               else
-                $DUMP_RESTORE_UTILS_PATH/pg_restore -h localhost -d babelfish_db -U jdbc_user --single-transaction ~/upgrade/dump/pg_dump_"$db_trimmed".archive > ~/upgrade/error.log
+                ~/dbg/bin/run.sh n$((DBGN+=1))-pg_restore $DUMP_RESTORE_UTILS_PATH/pg_restore -h localhost -d babelfish_db -U jdbc_user --single-transaction ~/upgrade/dump/pg_dump_"$db_trimmed".archive
               fi
             else
-              sudo PGPASSWORD=12345678 ~/${{ inputs.pg_new_dir }}/bin/psql -v ON_ERROR_STOP=1 -h localhost -d babelfish_db -U jdbc_user --single-transaction -f ~/upgrade/dump/pg_dump_globals_"$db_trimmed"_so.sql > ~/upgrade/error.log
+              ~/dbg/bin/run.sh n$((DBGN+=1))-psql sudo PGPASSWORD=12345678 ~/${{ inputs.pg_new_dir }}/bin/psql -v ON_ERROR_STOP=1 -h localhost -d babelfish_db -U jdbc_user --single-transaction -f ~/upgrade/dump/pg_dump_globals_"$db_trimmed"_so.sql
               if [[ '${{ inputs.dump_format }}' == 'plain' ]];then
-                sudo PGPASSWORD=12345678 $DUMP_RESTORE_UTILS_PATH/psql -v ON_ERROR_STOP=1 -h localhost -d babelfish_db -U jdbc_user --single-transaction -f ~/upgrade/dump/pg_dump_"$db_trimmed"_so.archive > ~/upgrade/error.log
-                sudo PGPASSWORD=12345678 $DUMP_RESTORE_UTILS_PATH/psql -v ON_ERROR_STOP=1 -h localhost -d babelfish_db -U jdbc_user --single-transaction -f ~/upgrade/dump/pg_dump_"$db_trimmed"_do.archive > ~/upgrade/error.log
+                ~/dbg/bin/run.sh n$((DBGN+=1))-psql sudo PGPASSWORD=12345678 $DUMP_RESTORE_UTILS_PATH/psql -v ON_ERROR_STOP=1 -h localhost -d babelfish_db -U jdbc_user --single-transaction -f ~/upgrade/dump/pg_dump_"$db_trimmed"_so.archive
+                ~/dbg/bin/run.sh n$((DBGN+=1))-psql sudo PGPASSWORD=12345678 $DUMP_RESTORE_UTILS_PATH/psql -v ON_ERROR_STOP=1 -h localhost -d babelfish_db -U jdbc_user --single-transaction -f ~/upgrade/dump/pg_dump_"$db_trimmed"_do.archive
               else
-                $DUMP_RESTORE_UTILS_PATH/pg_restore -h localhost -d babelfish_db -U jdbc_user --single-transaction ~/upgrade/dump/pg_dump_"$db_trimmed"_so.archive > ~/upgrade/error.log
-                $DUMP_RESTORE_UTILS_PATH/pg_restore -h localhost -d babelfish_db -U jdbc_user --single-transaction ~/upgrade/dump/pg_dump_"$db_trimmed"_do.archive > ~/upgrade/error.log
+                ~/dbg/bin/run.sh n$((DBGN+=1))-pg_restore $DUMP_RESTORE_UTILS_PATH/pg_restore -h localhost -d babelfish_db -U jdbc_user --single-transaction ~/upgrade/dump/pg_dump_"$db_trimmed"_so.archive
+                ~/dbg/bin/run.sh n$((DBGN+=1))-pg_restore $DUMP_RESTORE_UTILS_PATH/pg_restore -h localhost -d babelfish_db -U jdbc_user --single-transaction ~/upgrade/dump/pg_dump_"$db_trimmed"_do.archive
               fi
             fi
           done < <(tail -n +3 ~/upgrade/databases_file.txt | head -n -2)
 
           # Create rds_ad role
-          sudo PGPASSWORD=12345678 ~/${{ inputs.pg_new_dir }}/bin/psql -v ON_ERROR_STOP=1 -h localhost -d babelfish_db -U jdbc_user -c "CREATE ROLE rds_ad NOSUPERUSER NOLOGIN NOCREATEROLE INHERIT NOREPLICATION;"
+          ~/dbg/bin/run.sh n$((DBGN+=1))-psql sudo PGPASSWORD=12345678 ~/${{ inputs.pg_new_dir }}/bin/psql -v ON_ERROR_STOP=1 -h localhost -d babelfish_db -U jdbc_user -c "CREATE ROLE rds_ad NOSUPERUSER NOLOGIN NOCREATEROLE INHERIT NOREPLICATION;"
 
           # Create tds_fdw extension
-          sudo PGPASSWORD=12345678 ~/${{ inputs.pg_new_dir }}/bin/psql -v ON_ERROR_STOP=1 -h localhost -d babelfish_db -U jdbc_user -c "CREATE EXTENSION IF NOT EXISTS tds_fdw;"
+          ~/dbg/bin/run.sh n$((DBGN+=1))-psql sudo PGPASSWORD=12345678 ~/${{ inputs.pg_new_dir }}/bin/psql -v ON_ERROR_STOP=1 -h localhost -d babelfish_db -U jdbc_user -c "CREATE EXTENSION IF NOT EXISTS tds_fdw;"
 
           # Re-create windows login [abc\test]
           # This is the only special role which needs to created before re-creating
           # domain mappings, all other roles are created after domain mappings.
-          sqlcmd -S localhost -U jdbc_user -P 12345678 -Q "CREATE LOGIN [abc\test] FROM WINDOWS;"
+          ~/dbg/bin/run.sh n$((DBGN+=1))-sqlcmd sqlcmd -S localhost -U jdbc_user -P 12345678 -Q "CREATE LOGIN [abc\test] FROM WINDOWS;"
 
           # Re-create domain mappings
           while IFS='|' read -r nb fqdn; do
             # Remove leading and trailing spaces
             netbios="$(echo "${nb}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
             fqdn_name="$(echo "${fqdn}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
-            sqlcmd -S localhost -U jdbc_user -P 12345678 -Q "EXEC sys.babelfish_add_domain_mapping_entry '$netbios', '$fqdn_name';"
+            ~/dbg/bin/run.sh n$((DBGN+=1))-sqlcmd sqlcmd -S localhost -U jdbc_user -P 12345678 -Q "EXEC sys.babelfish_add_domain_mapping_entry '$netbios', '$fqdn_name';"
           done < <(tail -n +3 ~/upgrade/domains_file.txt | head -n -2)
 
           # Loop through the list of all the Babelfish logins and create them one by one.
@@ -248,15 +267,15 @@ runs:
             is_sysadmin_member="$(echo "${sa}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
             is_securityadmin_member="$(echo "${seca}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
             if [[ $login_type == 'U' ]];then
-              sqlcmd -S localhost -U jdbc_user -P 12345678 -Q "CREATE LOGIN [$orig_loginname] FROM WINDOWS WITH default_database = [$def_db], default_language = [$def_lang];"
+              ~/dbg/bin/run.sh n$((DBGN+=1))-sqlcmd sqlcmd -S localhost -U jdbc_user -P 12345678 -Q "CREATE LOGIN [$orig_loginname] FROM WINDOWS WITH default_database = [$def_db], default_language = [$def_lang];"
             else
-              sqlcmd -S localhost -U jdbc_user -P 12345678 -Q "CREATE LOGIN [$orig_loginname] WITH PASSWORD = '12345678', default_database = [$def_db], default_language = [$def_lang];"
+              ~/dbg/bin/run.sh n$((DBGN+=1))-sqlcmd sqlcmd -S localhost -U jdbc_user -P 12345678 -Q "CREATE LOGIN [$orig_loginname] WITH PASSWORD = '12345678', default_database = [$def_db], default_language = [$def_lang];"
             fi
             if [[ $is_sysadmin_member == 't' ]];then
-              sqlcmd -S localhost -U jdbc_user -P 12345678 -Q "ALTER ROLE sysadmin ADD MEMBER [$orig_loginname];"
+              ~/dbg/bin/run.sh n$((DBGN+=1))-sqlcmd sqlcmd -S localhost -U jdbc_user -P 12345678 -Q "ALTER ROLE sysadmin ADD MEMBER [$orig_loginname];"
             fi
             if [[ $is_securityadmin_member == 't' ]];then
-              sqlcmd -S localhost -U jdbc_user -P 12345678 -Q "ALTER ROLE securityadmin ADD MEMBER [$orig_loginname];"
+              ~/dbg/bin/run.sh n$((DBGN+=1))-sqlcmd sqlcmd -S localhost -U jdbc_user -P 12345678 -Q "ALTER ROLE securityadmin ADD MEMBER [$orig_loginname];"
             fi
           done < <(tail -n +3 ~/upgrade/logins_file.txt | head -n -2)
           
@@ -266,7 +285,7 @@ runs:
             orig_username="$(echo "${name}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
             login_name="$(echo "${login}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
             database_name="$(echo "${db}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
-            sqlcmd -S localhost -U jdbc_user -d "$database_name" -P 12345678 -Q "ALTER USER [$orig_username] WITH LOGIN = [$login_name];"
+            ~/dbg/bin/run.sh n$((DBGN+=1))-sqlcmd sqlcmd -S localhost -U jdbc_user -d "$database_name" -P 12345678 -Q "ALTER USER [$orig_username] WITH LOGIN = [$login_name];"
           done < <(tail -n +3 ~/upgrade/users_file.txt | head -n -2)
 
           # Re-create foreign servers and user mappings
@@ -299,14 +318,14 @@ runs:
               fi
             done
             # Execute the query to create the linked server
-            sqlcmd -S localhost -U jdbc_user -P 12345678 -Q "$query;"
+            ~/dbg/bin/run.sh n$((DBGN+=1))-sqlcmd sqlcmd -S localhost -U jdbc_user -P 12345678 -Q "$query;"
 
             # Update the query_timeout and connect_timeout
             if [[ "$query_timeout" -ne 0 ]]; then
-              sqlcmd -S localhost -U jdbc_user -P 12345678 -Q "EXEC sp_serveroption @server='$srvname', @optname='query timeout', @optvalue='$query_timeout';"
+              ~/dbg/bin/run.sh n$((DBGN+=1))-sqlcmd sqlcmd -S localhost -U jdbc_user -P 12345678 -Q "EXEC sp_serveroption @server='$srvname', @optname='query timeout', @optvalue='$query_timeout';"
             fi
             if [[ "$connect_timeout" -ne 0 ]]; then
-              sqlcmd -S localhost -U jdbc_user -P 12345678 -Q "EXEC sp_serveroption @server='$srvname', @optname='connect timeout', @optvalue='$connect_timeout';"
+              ~/dbg/bin/run.sh n$((DBGN+=1))-sqlcmd sqlcmd -S localhost -U jdbc_user -P 12345678 -Q "EXEC sp_serveroption @server='$srvname', @optname='connect timeout', @optvalue='$connect_timeout';"
             fi
 
             if [ "$umappings" == '' ]; then
@@ -334,16 +353,16 @@ runs:
               fi
             done
             # Execute the query to create the user mapping
-            sqlcmd -S localhost -U jdbc_user -P 12345678 -Q "$query;"
+            ~/dbg/bin/run.sh n$((DBGN+=1))-sqlcmd sqlcmd -S localhost -U jdbc_user -P 12345678 -Q "$query;"
           done < <(tail -n +3 ~/upgrade/servers_file.txt | head -n -2)
 
           # Restore the objects in PUBLIC schema.
-          sudo PGPASSWORD=12345678 $DUMP_RESTORE_UTILS_PATH/psql -h localhost -d babelfish_db -U jdbc_user -f ~/upgrade/dump/pg_dump_public.sql &> ~/upgrade/error_public_schema.log
+          ~/dbg/bin/run.sh n$((DBGN+=1))-psql sudo PGPASSWORD=12345678 $DUMP_RESTORE_UTILS_PATH/psql -h localhost -d babelfish_db -U jdbc_user -f ~/upgrade/dump/pg_dump_public.sql
         fi
         echo 'Database restore complete.'
         rm -rf ~/upgrade/dump
 
-        sqlcmd -S localhost -U jdbc_user -P 12345678 -Q "SELECT @@version GO"
+        ~/dbg/bin/run.sh n$((DBGN+=1))-sqlcmd sqlcmd -S localhost -U jdbc_user -P 12345678 -Q "SELECT @@version GO"
       shell: bash
 
     - name: Save cache

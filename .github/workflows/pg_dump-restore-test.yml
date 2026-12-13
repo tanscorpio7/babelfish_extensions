@@ -4,6 +4,7 @@ on:
     branches:
       - BABEL_*_DEV
       - BABEL_*_STABLE
+      - 'dbg-dump-hang-*'
   pull_request:
 
 concurrency:
@@ -44,6 +45,9 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v2
+
+      - name: DBG install gdb
+        run: sudo apt-get update -q && sudo apt-get install -y gdb elfutils || true
 
       - name: Install yq - yaml parser
         id: install-yq
@@ -151,4 +155,32 @@ jobs:
             ~/upgrade/*
             ~/psql*/data/logfile
             ~/failed-testscript-outputs
-            
+
+      - name: DBG collect debug files
+        if: always()
+        run: |
+          touch ~/dbg/STOP || true
+          pkill -f watchdog.sh || true
+          mkdir -p ~/dbg/serverlogs ~/dbg/upgrade ~/dbg/jdbc
+          cp ~/logfile ~/dbg/serverlogs/home-logfile 2>/dev/null || true
+          for f in ~/psql*/data/logfile; do
+            [ -f "$f" ] && cp "$f" ~/dbg/serverlogs/$(basename $(dirname $(dirname $f)))-logfile
+          done
+          for d in ~/psql*/data; do
+            [ -f "$d/postgresql.conf" ] && cp "$d/postgresql.conf" ~/dbg/serverlogs/$(basename $(dirname $d))-postgresql.conf
+            [ -f "$d/postgresql.auto.conf" ] && cp "$d/postgresql.auto.conf" ~/dbg/serverlogs/$(basename $(dirname $d))-postgresql.auto.conf
+          done
+          cp ~/upgrade/*.log ~/upgrade/*.txt ~/dbg/upgrade/ 2>/dev/null || true
+          cp -r ~/work/babelfish_extensions/babelfish_extensions/test/JDBC/Info ~/dbg/jdbc/ 2>/dev/null || true
+          ps -eo pid,ppid,etime,pcpu,stat,args > ~/dbg/ps-final.txt
+          gzip -f ~/dbg/dumpfiles/*.sql 2>/dev/null || true
+          tar czf ~/dbg.tgz -C ~ dbg
+          ls -l ~/dbg.tgz
+
+      - name: DBG upload debug files
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dbg-${{ matrix.upgrade-path.dump_method }}-${{ matrix.upgrade-path.title }}-${{ matrix.upgrade-path.dump_format }}-${{ matrix.upgrade-path.type }}
+          path: ~/dbg.tgz
+          retention-days: 7
