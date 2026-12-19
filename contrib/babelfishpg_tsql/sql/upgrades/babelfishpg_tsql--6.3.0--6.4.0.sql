@@ -1418,12 +1418,11 @@ END;
 $$ LANGUAGE pltsql;
 GRANT EXECUTE ON PROCEDURE sys.sp_procedure_params_100_managed TO PUBLIC;
 
--- DEFAULT constraint names: the name of a named DEFAULT of a T-SQL table is
--- stored in sys.babelfish_identifier_mapping (pg_attrdef rows, keyed by schema,
--- table and column). sys.default_constraints and sys.all_objects read it.
+-- PostgreSQL keeps no names for defaults, so the views below read the names of
+-- named DEFAULTs from sys.babelfish_identifier_mapping.
 create or replace view sys.default_constraints
 AS
--- the stored name of a named DEFAULT; an unnamed one has no row
+-- a named DEFAULT shows its stored name, an unnamed one a generated name
 select CAST(COALESCE(bim.original_identifier_name::text,
       'DF_' || COALESCE(CASE WHEN pg_catalog.octet_length(c.relname) >= 60 THEN
           (SELECT pg_catalog.lower(pg_catalog.substring(opt, 23) COLLATE "C")
@@ -1456,7 +1455,7 @@ left join sys.babelfish_identifier_mapping bim on bim.nspname = n.nspname
   and bim.pg_catalog_type = 'pg_attrdef'::regclass::oid
   and bim.parent_name = c.relname and bim.truncated_identifier_name = a.attname
 WHERE a.attgenerated = ''
--- the tables sys.tables lists: no partitions, no table types
+-- only the tables sys.tables lists, so partitions and table types are left out
 AND c.relkind in ('r', 'p') AND NOT c.relispartition
 AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend dep
   WHERE dep.classid = 'pg_class'::regclass AND dep.objid = c.oid
@@ -1891,10 +1890,9 @@ left join sys.shipped_objects_not_in_sys nis on nis.name = ('TT_' || tt.name || 
 ) ot;
 GRANT SELECT ON sys.all_objects TO PUBLIC;
 
--- 6.3.0 stored a pg_constraint row for a long DEFAULT name, though a DEFAULT
--- is no pg_constraint. Such a row matches no constraint and does not record
--- the column, so delete the pg_constraint rows that no constraint of that
--- name in that schema matches.
+-- 6.3.0 stored long DEFAULT names as pg_constraint rows. Those rows match no
+-- constraint and do not record the column, so they cannot be moved to the new
+-- form and are deleted.
 DELETE FROM sys.babelfish_identifier_mapping m
  WHERE m.pg_catalog_type = 'pg_constraint'::regclass::oid
    AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint c

@@ -2571,7 +2571,7 @@ object_id(PG_FUNCTION_ARGS)
 					result = relid;
 				}
 			}
-			/* a DEFAULT constraint is not in pg_constraint */
+			/* PostgreSQL keeps no DEFAULT names, so they are looked up apart */
 			else if (!strcmp(object_type, "d") && pltsql_enable_default_constraint_names)
 				result = get_default_constraint_oid(object_name, schema_oid, user_id);
 			else if (!strcmp(object_type, "c") || !strcmp(object_type, "d") || !strcmp(object_type, "f") ||
@@ -2676,10 +2676,7 @@ object_id(PG_FUNCTION_ARGS)
 				result = tsql_get_constraint_oid(object_name, schema_oid, user_id);
 			}
 
-			/*
-			 * A DEFAULT constraint is looked up last; its name is not in
-			 * pg_constraint.
-			 */
+			/* DEFAULT names are not in pg_constraint, so they come last */
 			if (!OidIsValid(result) && pltsql_enable_default_constraint_names)
 				result = get_default_constraint_oid(object_name, schema_oid,
 													user_id);
@@ -3035,7 +3032,7 @@ object_name(PG_FUNCTION_ARGS)
 
 	if (!found && pltsql_enable_default_constraint_names)
 	{
-		/* search in pg_attrdef by object_id: a DEFAULT constraint */
+		/* the object may be a DEFAULT, whose name is kept apart */
 		int			type = OBJECT_TYPE_UNKNOWN;
 
 		if (get_object_from_pg_attrdef(object_id, user_id, &type, &schema_id,
@@ -4172,7 +4169,7 @@ object_schema_name(PG_FUNCTION_ARGS)
 	}
 	if (!OidIsValid(namespace_oid) && pltsql_enable_default_constraint_names)
 	{							/* if not found earlier */
-		/* Lookup namespace_oid in pg_attrdef: set only for a DEFAULT */
+		/* a DEFAULT is in the schema of its table */
 		int			type;
 
 		(void) get_object_from_pg_attrdef(object_id, user_id, &type,

@@ -77,18 +77,12 @@ GRANT SELECT ON sys.babelfish_namespace_ext TO PUBLIC;
 -- (identified by the pg_catalog_type column):
 --   * Constraints              (pg_constraint) - PRIMARY KEY, FOREIGN KEY,
 --                                                CHECK and UNIQUE
---   * DEFAULT constraints      (pg_attrdef)    - one row for every named
---                                                DEFAULT of a T-SQL table,
---                                                whatever its length: the
---                                                user-given name, downcased
---                                                and whole. Keyed by the
---                                                column name, with the table as
---                                                parent. An unnamed default
---                                                has no row and is shown as
---                                                'DF_<table>_<oid>'. The views
---                                                sys.default_constraints and
---                                                sys.all_objects show these
---                                                names.
+--   * DEFAULT constraints      (pg_attrdef)    - every named DEFAULT of a
+--                                                T-SQL table, whatever its
+--                                                length, since PostgreSQL
+--                                                keeps no name for a default.
+--                                                Keyed by column, with the
+--                                                table as parent.
 --   * Sequences                (pg_class)
 --   * User-defined types        (pg_type)      - CREATE TYPE ... FROM ...
 --   * Procedure/function params (pg_proc)

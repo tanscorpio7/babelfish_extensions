@@ -4018,7 +4018,7 @@ sp_rename_internal(PG_FUNCTION_ARGS)
 
 				update_bbf_ident_mapping_key(NULL, new_phys, physical_schema,
 											 BBF_IDENT_CONSTRAINT, old_phys);
-				/* DEFAULT names are keyed on the physical table name too */
+				/* DEFAULT names are kept per table as well */
 				update_bbf_ident_mapping_key(NULL, new_phys, physical_schema,
 											 BBF_IDENT_DEFAULT, old_phys);
 				pfree(old_phys);
@@ -4027,10 +4027,7 @@ sp_rename_internal(PG_FUNCTION_ARGS)
 			}
 		}
 
-		/*
-		 * DEFAULT names are also keyed on the physical column name: move the
-		 * renamed column's to its new name.
-		 */
+		/* a DEFAULT name is kept per column, so it moves with the column */
 		if (objtype_code == OBJECT_COLUMN && schema_name != NULL)
 		{
 			char	   *physical_schema = get_physical_schema_from_logical(schema_name);

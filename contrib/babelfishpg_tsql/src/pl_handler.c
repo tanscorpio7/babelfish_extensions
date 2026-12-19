@@ -2020,7 +2020,7 @@ pltsql_post_parse_analyze(ParseState *pstate, Query *query, JumbleState *jstate)
 						if ((*common_utility_plugin_ptr->is_tsql_rowversion_or_timestamp_datatype) (attr->atttypid))
 						{
 							seen_rowversion = true;
-							/* copied: it is used after RelationClose */
+							/* the name is used after the relation is closed */
 							rowversion_column_name =
 								pstrdup(NameStr(attr->attname));
 						}
@@ -3891,12 +3891,10 @@ validateUserAndRole(char *name)
  */
 
 /*
- * Keep DEFAULT names in step with ALTER TABLE: turn ADD CONSTRAINT of a
- * DEFAULT into SET DEFAULT and store its name, turn DROP CONSTRAINT of a named
- * DEFAULT into DROP DEFAULT, and delete the name when the default or its
- * column goes away. The DEFAULT names of added columns are stored after the
- * statement has run. With DEFAULT constraint names turned off, names are only
- * deleted.
+ * PostgreSQL has no named defaults, so ALTER TABLE is adjusted here: an added
+ * named DEFAULT becomes SET DEFAULT, a DROP CONSTRAINT of one becomes DROP
+ * DEFAULT, and stored names follow their defaults and columns. With the names
+ * turned off, names are still removed so that none is left stale.
  */
 static void
 update_default_constraint_names(AlterTableStmt *atstmt,
@@ -3917,9 +3915,8 @@ update_default_constraint_names(AlterTableStmt *atstmt,
 		Constraint *c = (Constraint *) cmd->def;
 
 		/*
-		 * PostgreSQL adds a DEFAULT only as the default of its column, so a
-		 * named DEFAULT added as a constraint is set as the column's default
-		 * in every case; its name is stored below.
+		 * PostgreSQL cannot add a DEFAULT as a constraint, so this is done
+		 * even when no name is kept.
 		 */
 		if (cmd->subtype == AT_AddConstraint && c && IsA(c, Constraint) &&
 			c->contype == CONSTR_DEFAULT)
@@ -3952,8 +3949,8 @@ update_default_constraint_names(AlterTableStmt *atstmt,
 									 AlterTableGetLockLevel(atstmt->cmds));
 
 	/*
-	 * Temp tables keep no names. A #temp table can also outlive the temp
-	 * schema it was created in when temp tables are not transactional.
+	 * Temp tables keep no names. When temp tables are not transactional, a
+	 * #temp table can outlive the temp schema it was made in.
 	 */
 	if (!OidIsValid(relid) ||
 		get_rel_persistence(relid) == RELPERSISTENCE_TEMP)
@@ -4069,14 +4066,10 @@ update_default_constraint_names(AlterTableStmt *atstmt,
  * the ADD and DROP paths so the mapping is filed under (and later looked up /
  * cleaned up in) the constraint's actual schema rather than defaulting to dbo.
  *
- * UNIQUE/PRIMARY KEY constraints create a backing index whose original name
- * must be recorded after the index exists, and the DEFAULT names of added
- * columns are stored after the columns and their other constraints exist, so
- * that a name used twice is found. For those cases this function dispatches
- * the statement itself (via call_prev_ProcessUtility) and returns true to
- * tell the caller it must return (the ALTER is already executed and cleanup
- * done). Otherwise it returns false and the caller falls through to the
- * normal post-switch dispatch.
+ * Some names can be stored only after the ALTER has run: a UNIQUE or PRIMARY
+ * KEY name goes on the index it creates, and a DEFAULT name of an added column
+ * is checked against the constraints added with it. Then the statement is run
+ * here and true is returned, so that the caller does not run it again.
  */
 static bool
 store_alter_table_constraint_original_names(AlterTableStmt *atstmt,
@@ -4156,7 +4149,6 @@ store_alter_table_constraint_original_names(AlterTableStmt *atstmt,
 				con->location < 0)
 				continue;
 
-			/* NULL unless con->location points at the CONSTRAINT keyword */
 			orig = constraint_original_name(queryString, con->location);
 
 			if (orig && strlen(orig) >= NAMEDATALEN)
@@ -4185,11 +4177,7 @@ store_alter_table_constraint_original_names(AlterTableStmt *atstmt,
 		}
 	}
 
-	/*
-	 * If the statement added any UNIQUE/PRIMARY KEY constraints or columns,
-	 * execute the ALTER now (so the backing indexes and the columns exist),
-	 * then record each original index name and the DEFAULT names.
-	 */
+	/* run the ALTER now when a name needs the index or column it creates */
 	if (pk_uq_orig_names != NIL || add_column_defaults)
 	{
 		call_prev_ProcessUtility(pstmt, queryString, readOnlyTree, context, params, queryEnv, dest, qc);

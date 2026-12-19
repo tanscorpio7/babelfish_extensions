@@ -4825,9 +4825,9 @@ tsql_alter_table_cmd:
 									"DROP DEFAULT; it cannot be dropped by name"));
 
 					/*
-					 * A named DEFAULT is added as a constraint, as PostgreSQL
-					 * adds other named constraints; an unnamed one sets the
-					 * column's default.
+					 * A named DEFAULT gets the ADD CONSTRAINT shape PostgreSQL
+					 * gives other named constraints, so that its name and its
+					 * place in the text reach the code that keeps names.
 					 */
 					if ($2)
 					{
