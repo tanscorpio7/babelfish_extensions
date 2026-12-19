@@ -4824,11 +4824,11 @@ tsql_alter_table_cmd:
 								errmsg("DEFAULT added. To drop the default, use ALTER TABLE...ALTER COLUMN..."
 									"DROP DEFAULT; it cannot be dropped by name"));
 
-					n->subtype = AT_ColumnDefault;
-					n->name = $6;
-					n->def = $4;
-
-					/* a name is taken off before the default is set */
+					/*
+					 * A named DEFAULT is added as a constraint, as PostgreSQL
+					 * adds other named constraints; an unnamed one sets the
+					 * column's default.
+					 */
 					if ($2)
 					{
 						Constraint *c = makeNode(Constraint);
@@ -4836,8 +4836,16 @@ tsql_alter_table_cmd:
 						c->contype = CONSTR_DEFAULT;
 						c->conname = $2;
 						c->raw_expr = $4;
+						c->keys = list_make1(makeString($6));
 						c->location = @2;
+						n->subtype = AT_AddConstraint;
 						n->def = (Node *) c;
+					}
+					else
+					{
+						n->subtype = AT_ColumnDefault;
+						n->name = $6;
+						n->def = $4;
 					}
 					$$ = (Node *)n;
 				}

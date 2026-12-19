@@ -2114,15 +2114,11 @@ pltsql_post_parse_analyze(ParseState *pstate, Query *query, JumbleState *jstate)
 							case AT_ColumnDefault:
 								{
 									int			colnamelen = strlen(cmd->name);
-									Node	   *def = cmd->def;
 
-									/* a named DEFAULT is a Constraint */
-									if (def && IsA(def, Constraint))
-										def = ((Constraint *) def)->raw_expr;
-									if (nodeTag(def) == T_FuncCall)
+									if (nodeTag(cmd->def) == T_FuncCall)
 									{
 										if (atstmt->relation->relpersistence == RELPERSISTENCE_TEMP && 
-											!checkAndSetTsqlSystemFunc(castNode(FuncCall, def)))
+											!checkAndSetTsqlSystemFunc(castNode(FuncCall, cmd->def)))
 										{
 											ereport(ERROR,
 													(errcode(ERRCODE_INVALID_COLUMN_DEFINITION),
@@ -3302,6 +3298,11 @@ validate_rowversion_table_constraint(Constraint *c, char *rowversion_column_name
 				colnames = c->fk_attrs;
 				break;
 			}
+		case CONSTR_DEFAULT:
+			{
+				colnames = c->keys;
+				break;
+			}
 		default:
 			break;
 	}
@@ -3336,6 +3337,10 @@ validate_rowversion_table_constraint(Constraint *c, char *rowversion_column_name
 				found = true;
 			}
 
+			if (found && c->contype == CONSTR_DEFAULT)
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("Defaults cannot be created on columns of data type timestamp.")));
 			if (found)
 				ereport(ERROR,
 						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
@@ -3886,18 +3891,18 @@ validateUserAndRole(char *name)
  */
 
 /*
- * Keep DEFAULT names in step with ALTER TABLE: store the name of a DEFAULT
- * set for a column, turn DROP CONSTRAINT of a named DEFAULT into DROP DEFAULT,
- * and delete the name when the default or its column goes away. The DEFAULT
- * names of added columns are stored after the statement has run. With
- * DEFAULT constraint names turned off, names are only deleted.
+ * Keep DEFAULT names in step with ALTER TABLE: turn ADD CONSTRAINT of a
+ * DEFAULT into SET DEFAULT and store its name, turn DROP CONSTRAINT of a named
+ * DEFAULT into DROP DEFAULT, and delete the name when the default or its
+ * column goes away. The DEFAULT names of added columns are stored after the
+ * statement has run. With DEFAULT constraint names turned off, names are only
+ * deleted.
  */
 static void
 update_default_constraint_names(AlterTableStmt *atstmt,
 								const char *queryString)
 {
 	ListCell   *lc;
-	ListCell   *nlc;
 	List	   *named = NIL;
 	Oid			relid;
 	char	   *nspname;
@@ -3906,23 +3911,24 @@ update_default_constraint_names(AlterTableStmt *atstmt,
 	bool		names = tsql && pltsql_enable_default_constraint_names;
 	bool		relevant = false;
 
-	/*
-	 * The T-SQL grammar gives a named DEFAULT as a Constraint; PostgreSQL
-	 * sets the default from its expression. named holds the Constraint of
-	 * each command, or NULL.
-	 */
 	foreach(lc, atstmt->cmds)
 	{
 		AlterTableCmd *cmd = (AlterTableCmd *) lfirst(lc);
-		Constraint *c = NULL;
+		Constraint *c = (Constraint *) cmd->def;
 
-		if (cmd->subtype == AT_ColumnDefault && cmd->def &&
-			IsA(cmd->def, Constraint))
+		/*
+		 * PostgreSQL adds a DEFAULT only as the default of its column, so a
+		 * named DEFAULT added as a constraint is set as the column's default
+		 * in every case; its name is stored below.
+		 */
+		if (cmd->subtype == AT_AddConstraint && c && IsA(c, Constraint) &&
+			c->contype == CONSTR_DEFAULT)
 		{
-			c = (Constraint *) cmd->def;
+			named = lappend(named, c);
+			cmd->subtype = AT_ColumnDefault;
+			cmd->name = strVal(linitial(c->keys));
 			cmd->def = c->raw_expr;
 		}
-		named = lappend(named, c);
 
 		if (cmd->subtype == AT_ColumnDefault ||
 			(tsql && cmd->subtype == AT_DropColumn) ||
@@ -3962,7 +3968,7 @@ update_default_constraint_names(AlterTableStmt *atstmt,
 	}
 	relname = get_rel_name(relid);
 
-	forboth(lc, atstmt->cmds, nlc, named)
+	foreach(lc, atstmt->cmds)
 	{
 		AlterTableCmd *cmd = (AlterTableCmd *) lfirst(lc);
 
@@ -3998,29 +4004,11 @@ update_default_constraint_names(AlterTableStmt *atstmt,
 					break;
 				}
 			case AT_ColumnDefault:
-				{
-					Constraint *c = (Constraint *) lfirst(nlc);
-
-					if (names && c)
-					{
-						char	   *original_name;
-
-						original_name = constraint_original_name(queryString,
-																 c->location);
-						store_default_constraint_name(relid, nspname, relname,
-													  cmd->name, c->conname,
-													  original_name);
-						if (original_name)
-							pfree(original_name);
-					}
-					else if (cmd->name)
-					{
-						/* an unnamed default, or none, replaces the old one */
-						delete_bbf_ident_mapping(cmd->name, nspname,
-												 BBF_IDENT_DEFAULT, relname);
-					}
-					break;
-				}
+				/* a new default, or none, takes the old one's name away */
+				if (cmd->name)
+					delete_bbf_ident_mapping(cmd->name, nspname,
+											 BBF_IDENT_DEFAULT, relname);
+				break;
 			case AT_DropColumn:
 				/* the drop hook covers the PostgreSQL endpoint */
 				if (tsql && cmd->name)
@@ -4050,6 +4038,19 @@ update_default_constraint_names(AlterTableStmt *atstmt,
 			default:
 				break;
 		}
+	}
+
+	foreach(lc, names ? named : NIL)
+	{
+		Constraint *c = (Constraint *) lfirst(lc);
+		char	   *original_name = constraint_original_name(queryString,
+															 c->location);
+
+		store_default_constraint_name(relid, nspname, relname,
+									  strVal(linitial(c->keys)), c->conname,
+									  original_name);
+		if (original_name)
+			pfree(original_name);
 	}
 	list_free(named);
 	pfree(nspname);
