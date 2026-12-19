@@ -315,7 +315,8 @@ int
 ~~END~~
 
 
--- OBJECT_NAME and OBJECT_SCHEMA_NAME of a DEFAULT give the name the view shows;
+-- OBJECT_NAME of a named DEFAULT gives the name the view shows, and of an
+-- unnamed one NULL, as before; OBJECT_SCHEMA_NAME gives the schema of both;
 -- OBJECT_ID of that name gives a named one back, not an unnamed one
 CREATE SCHEMA babel_6221_n_s
 GO
@@ -337,10 +338,10 @@ ORDER BY SCHEMA_NAME(schema_id), parent_column_id
 GO
 ~~START~~
 varchar#!#varchar#!#varchar#!#varchar
-a#!#same#!#babel_6221_n_s#!#differs
+a#!#<NULL>#!#babel_6221_n_s#!#differs
 z#!#same#!#babel_6221_n_s#!#same
 a#!#same#!#dbo#!#same
-b#!#same#!#dbo#!#differs
+b#!#<NULL>#!#dbo#!#differs
 c#!#same#!#dbo#!#same
 ~~END~~
 

@@ -1418,7 +1418,7 @@ END;
 $$ LANGUAGE pltsql;
 GRANT EXECUTE ON PROCEDURE sys.sp_procedure_params_100_managed TO PUBLIC;
 
--- DEFAULT constraint names: a named DEFAULT of a T-SQL table now has its name
+-- DEFAULT constraint names: the name of a named DEFAULT of a T-SQL table is
 -- stored in sys.babelfish_identifier_mapping (pg_attrdef rows, keyed by schema,
 -- table and column). sys.default_constraints and sys.all_objects read it.
 create or replace view sys.default_constraints

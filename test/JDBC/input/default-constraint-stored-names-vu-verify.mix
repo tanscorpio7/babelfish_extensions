@@ -190,7 +190,8 @@ GO
 SELECT COUNT(*) FROM sys.babelfish_identifier_mapping WHERE pg_catalog_type = 2604 AND parent_name = 'babel_6221_n_rb'
 GO
 
--- OBJECT_NAME and OBJECT_SCHEMA_NAME of a DEFAULT give the name the view shows;
+-- OBJECT_NAME of a named DEFAULT gives the name the view shows, and of an
+-- unnamed one NULL, as before; OBJECT_SCHEMA_NAME gives the schema of both;
 -- OBJECT_ID of that name gives a named one back, not an unnamed one
 CREATE SCHEMA babel_6221_n_s
 GO

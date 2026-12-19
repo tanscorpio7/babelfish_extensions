@@ -2580,8 +2580,8 @@ object_id(PG_FUNCTION_ARGS)
 				 */
 				if (!strcmp(object_type, "d") &&
 					pltsql_enable_default_constraint_names)
-					result = lookup_default_constraint_oid(object_name,
-														   schema_oid, user_id);
+					result = get_default_constraint_oid(object_name,
+														schema_oid, user_id);
 				else
 					result = tsql_get_constraint_oid(object_name, schema_oid,
 													 user_id);
@@ -2687,12 +2687,12 @@ object_id(PG_FUNCTION_ARGS)
 			 * babelfish_identifier_mapping_name_idx. The schema's DEFAULT
 			 * name rows are read only when that index is missing or the key
 			 * has the shape of a hashed long name (see
-			 * lookup_default_constraint_oid). The same holds for
-			 * OBJECT_ID(name, 'D').
+			 * get_default_constraint_oid). The same holds for OBJECT_ID(name,
+			 * 'D').
 			 */
 			if (!OidIsValid(result) && pltsql_enable_default_constraint_names)
-				result = lookup_default_constraint_oid(object_name, schema_oid,
-													   user_id);
+				result = get_default_constraint_oid(object_name, schema_oid,
+													user_id);
 		}
 	}
 
@@ -3052,7 +3052,7 @@ object_name(PG_FUNCTION_ARGS)
 									   NULL) &&
 			type == OBJECT_TYPE_DEFAULT_CONSTRAINT)
 		{
-			char	   *name = default_constraint_name_by_oid(object_id);
+			char	   *name = get_default_constraint_name(object_id);
 
 			if (name)
 				result_text = cstring_to_text(name);
