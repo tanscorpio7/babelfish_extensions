@@ -79,16 +79,6 @@ get_bbf_ident_mapping_idx_oid(void)
 	return bbf_ident_mapping_idx_oid;
 }
 
-Oid
-get_bbf_ident_mapping_name_idx_oid(void)
-{
-	if (!OidIsValid(bbf_ident_mapping_name_idx_oid))
-		bbf_ident_mapping_name_idx_oid =
-			get_relname_relid(BBF_IDENT_MAPPING_NAME_IDX_NAME,
-							  get_namespace_oid("sys", false));
-	return bbf_ident_mapping_name_idx_oid;
-}
-
 /*
  * bbf_ident_mapping_catalog_oid - Map a BbfIdentMappingObjType to the
  * pg_catalog_type OID stored in the mapping catalog. Centralizes the
@@ -447,9 +437,8 @@ delete_bbf_ident_mapping_for_drop(ObjectType removeType,
 }
 
 /*
- * update_bbf_ident_mapping_key - Give the entries matching nspname +
- * pg_catalog_type + parent_name the physical name new_name. Overloaded on
- * truncated_name, as delete_bbf_ident_mapping is:
+ * Give the entries matching nspname + pg_catalog_type + parent_name the
+ * physical name new_name. Like the delete, it acts on truncated_name:
  *   - truncated_name != NULL: the single row of that name gets new_name as
  *     its truncated_identifier_name (the column that keys a DEFAULT row was
  *     renamed).
@@ -1144,9 +1133,9 @@ store_table_constraint_original_names(CreateStmt *create_stmt, RangeVar *rel,
 				 * A DEFAULT keeps its name, whole, in its own row; it is
 				 * checked against the table's constraints, which exist now.
 				 * Table types are not tracked: DROP TYPE keeps no row clean.
-				 * With babelfishpg_tsql.enable_default_constraint_names off,
-				 * a DEFAULT is handled as any other constraint below: only a
-				 * long name is kept.
+				 * With DEFAULT constraint names turned off, a DEFAULT is
+				 * handled as any other constraint below: only a long name is
+				 * kept.
 				 */
 				if (IsA(con, Constraint) && con->contype == CONSTR_DEFAULT &&
 					pltsql_enable_default_constraint_names)
@@ -1643,28 +1632,6 @@ store_default_constraint_name(Oid relid, const char *nspname,
 		pfree(full);
 }
 
-/* length of the MD5 hash pltsql_truncate_identifier appends */
-#define TRUNCATED_NAME_HASH_LEN 32
-/* shortest prefix it keeps: 31 bytes, cut back to a character boundary */
-#define TRUNCATED_NAME_MIN_PREFIX_LEN \
-	(NAMEDATALEN - TRUNCATED_NAME_HASH_LEN - 1 - (MAX_MULTIBYTE_CHAR_LEN - 1))
-
-/*
- * Return true if key may be a long name cut with an MD5 hash, which the name
- * index cannot find.
- */
-static bool
-key_may_be_hashed_name(const char *key, size_t keylen)
-{
-	if (keylen < TRUNCATED_NAME_MIN_PREFIX_LEN + TRUNCATED_NAME_HASH_LEN ||
-		keylen >= NAMEDATALEN)
-		return false;
-	for (size_t i = keylen - TRUNCATED_NAME_HASH_LEN; i < keylen; i++)
-		if (!((key[i] >= '0' && key[i] <= '9') || (key[i] >= 'a' && key[i] <= 'f')))
-			return false;
-	return true;
-}
-
 /*
  * Return the pg_attrdef OID of a DEFAULT named key in schema nspoid that
  * user_id may see, or InvalidOid. Used by OBJECT_ID().
@@ -1679,7 +1646,6 @@ get_default_constraint_oid(const char *key, Oid nspoid, Oid user_id)
 	NameData	names[3];
 	char	   *nspname;
 	size_t		keylen;
-	Oid			name_idx = get_bbf_ident_mapping_name_idx_oid();
 	Oid			result = InvalidOid;
 
 	if (key == NULL || !OidIsValid(nspoid) || !OidIsValid(get_bbf_ident_mapping_oid()))
@@ -1692,26 +1658,10 @@ get_default_constraint_oid(const char *key, Oid nspoid, Oid user_id)
 	init_bbf_ident_mapping_keys(skey, names, 2, nspname, BBF_IDENT_DEFAULT,
 								NULL, NULL);
 	rel = table_open(get_bbf_ident_mapping_oid(), AccessShareLock);
-	if (!OidIsValid(name_idx) || key_may_be_hashed_name(key, keylen))
-		scan = systable_beginscan(rel, get_bbf_ident_mapping_idx_oid(), true,
-								  NULL, 2, skey);
-	else
-	{
-		/* the name is the third index column */
-		Relation	irel = index_open(name_idx, AccessShareLock);
-		Oid			opfamily = irel->rd_opfamily[2];
-		Oid			opcintype = irel->rd_opcintype[2];
-		Oid			collid = irel->rd_indcollation[2];
-		Oid			eqop;
 
-		index_close(irel, NoLock);
-		eqop = get_opfamily_member(opfamily, opcintype, opcintype,
-								   BTEqualStrategyNumber);
-		ScanKeyEntryInitialize(&skey[2], 0, Anum_bbf_ident_mapping_original_name,
-							   BTEqualStrategyNumber, InvalidOid, collid,
-							   get_opcode(eqop), CStringGetTextDatum(key));
-		scan = systable_beginscan(rel, name_idx, true, NULL, 3, skey);
-	}
+	/* DEFAULT rows key on the column, so every DEFAULT of the schema is read */
+	scan = systable_beginscan(rel, get_bbf_ident_mapping_idx_oid(), true,
+							  NULL, 2, skey);
 	while (!OidIsValid(result) &&
 		   HeapTupleIsValid(tuple = systable_getnext(scan)))
 	{
@@ -1783,15 +1733,6 @@ get_default_constraint_name(Oid attrdef_oid)
 }
 
 /*
- * Return true if the current database has the Babelfish extension.
- */
-bool
-default_names_kept_here(void)
-{
-	return OidIsValid(get_extension_oid("babelfishpg_tsql", true));
-}
-
-/*
  * Delete the mapping rows of a table or column dropped from the PostgreSQL
  * endpoint. Called from the object access hook. T-SQL drops are handled by
  * their own DDL handlers. Internal drops are skipped.
@@ -1811,9 +1752,18 @@ delete_bbf_ident_mapping_on_drop(Oid relid, int subId, void *arg)
 		return;
 	relkind = get_rel_relkind(relid);
 	if ((relkind != RELKIND_RELATION && relkind != RELKIND_PARTITIONED_TABLE) ||
-		get_rel_persistence(relid) == RELPERSISTENCE_TEMP ||
-		!default_names_kept_here())
+		get_rel_persistence(relid) == RELPERSISTENCE_TEMP)
 		return;
+
+	/* only tables in a schema of a Babelfish database have names */
+	nspname = get_namespace_name(get_rel_namespace(relid));
+	if (nspname == NULL ||
+		!DbidIsValid(get_dbid_from_physical_schema_name(nspname, true)))
+	{
+		if (nspname)
+			pfree(nspname);
+		return;
+	}
 
 	/* DROP EXTENSION can drop the catalog before the objects it lists */
 	mapping = get_bbf_ident_mapping_oid();
@@ -1821,9 +1771,11 @@ delete_bbf_ident_mapping_on_drop(Oid relid, int subId, void *arg)
 		!SearchSysCacheExists1(RELOID, ObjectIdGetDatum(mapping)) ||
 		!SearchSysCacheExists1(RELOID,
 							   ObjectIdGetDatum(get_bbf_ident_mapping_idx_oid())))
+	{
+		pfree(nspname);
 		return;
+	}
 
-	nspname = get_namespace_name(get_rel_namespace(relid));
 	relname = get_rel_name(relid);
 	if (subId == 0)
 		delete_bbf_ident_mapping_for_drop(OBJECT_TABLE, nspname, relname);

@@ -132,10 +132,6 @@ CREATE TABLE sys.babelfish_identifier_mapping (
 	parent_name NAME NOT NULL DEFAULT '',
 	PRIMARY KEY (nspname, pg_catalog_type, parent_name, truncated_identifier_name)
 );
--- Finds a named DEFAULT constraint by name when no table is given
--- (OBJECT_ID), without reading every row of the schema.
-CREATE INDEX babelfish_identifier_mapping_name_idx ON sys.babelfish_identifier_mapping
-	(nspname, pg_catalog_type, original_identifier_name);
 GRANT SELECT ON sys.babelfish_identifier_mapping TO PUBLIC;
 SELECT pg_catalog.pg_extension_config_dump('sys.babelfish_identifier_mapping', '');
 

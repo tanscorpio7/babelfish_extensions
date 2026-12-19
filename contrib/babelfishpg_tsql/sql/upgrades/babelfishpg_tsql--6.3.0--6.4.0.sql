@@ -1902,13 +1902,6 @@ DELETE FROM sys.babelfish_identifier_mapping m
                    WHERE n.nspname = m.nspname
                      AND c.conname = m.truncated_identifier_name);
 
--- Finds a named DEFAULT constraint by name when no table is given
--- (OBJECT_ID), without reading every row of the schema.
-SET allow_system_table_mods = on;
-CREATE INDEX IF NOT EXISTS babelfish_identifier_mapping_name_idx ON sys.babelfish_identifier_mapping
-	(nspname, pg_catalog_type, original_identifier_name);
-RESET allow_system_table_mods;
-
 -- Drops the temporary procedure used by the upgrade script.
 -- Please have this be one of the last statements executed in this upgrade script.
 DROP PROCEDURE sys.babelfish_drop_deprecated_object(varchar, varchar, varchar, varchar);

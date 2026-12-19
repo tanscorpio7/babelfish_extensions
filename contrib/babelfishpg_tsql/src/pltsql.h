@@ -2396,7 +2396,6 @@ typedef enum BbfIdentMappingObjType
 
 extern Oid	get_bbf_ident_mapping_oid(void);
 extern Oid	get_bbf_ident_mapping_idx_oid(void);
-extern Oid	get_bbf_ident_mapping_name_idx_oid(void);
 extern void insert_bbf_ident_mapping(const char *truncated_name,
 									 const char *original_name,
 									 const char *nspname,
@@ -2436,7 +2435,6 @@ extern Oid	get_default_constraint_oid(const char *key, Oid nspoid,
 									   Oid user_id);
 extern char *get_default_constraint_name(Oid attrdef_oid);
 pg_noreturn extern void report_name_in_use(const char *name);
-extern bool default_names_kept_here(void);
 extern void delete_bbf_ident_mapping_on_drop(Oid relid, int subId,
 											 void *arg);
 extern void store_table_constraint_original_names(CreateStmt *create_stmt,

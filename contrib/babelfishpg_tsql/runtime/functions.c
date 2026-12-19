@@ -2571,20 +2571,14 @@ object_id(PG_FUNCTION_ARGS)
 					result = relid;
 				}
 			}
+			/* a DEFAULT constraint is not in pg_constraint */
+			else if (!strcmp(object_type, "d") && pltsql_enable_default_constraint_names)
+				result = get_default_constraint_oid(object_name, schema_oid, user_id);
 			else if (!strcmp(object_type, "c") || !strcmp(object_type, "d") || !strcmp(object_type, "f") ||
 					 !strcmp(object_type, "pk") || !strcmp(object_type, "uq"))
 			{
-				/*
-				 * DEFAULT constraints are not in pg_constraint, and a
-				 * constraint found there by name is never one.
-				 */
-				if (!strcmp(object_type, "d") &&
-					pltsql_enable_default_constraint_names)
-					result = get_default_constraint_oid(object_name,
-														schema_oid, user_id);
-				else
-					result = tsql_get_constraint_oid(object_name, schema_oid,
-													 user_id);
+				/* search in pg_constraint by name and schema oid */
+				result = tsql_get_constraint_oid(object_name, schema_oid, user_id);
 			}
 			else if (!strcmp(object_type, "af") || !strcmp(object_type, "fn") || !strcmp(object_type, "fs") ||
 					 !strcmp(object_type, "ft") || !strcmp(object_type, "if") || !strcmp(object_type, "p") ||
@@ -2683,12 +2677,8 @@ object_id(PG_FUNCTION_ARGS)
 			}
 
 			/*
-			 * DEFAULT constraints last, through
-			 * babelfish_identifier_mapping_name_idx. The schema's DEFAULT
-			 * name rows are read only when that index is missing or the key
-			 * has the shape of a hashed long name (see
-			 * get_default_constraint_oid). The same holds for OBJECT_ID(name,
-			 * 'D').
+			 * A DEFAULT constraint is looked up last; its name is not in
+			 * pg_constraint.
 			 */
 			if (!OidIsValid(result) && pltsql_enable_default_constraint_names)
 				result = get_default_constraint_oid(object_name, schema_oid,
