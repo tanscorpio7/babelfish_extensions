@@ -6565,14 +6565,26 @@ make_restarget_from_cstr_list(List * l)
 }
 
 /*
- * The PIVOT source query runs as text through SPI in sys.bbf_pivot(), so its
- * T-SQL variables and parameters (@name) become $1..$n there and their values
- * are passed to sys.bbf_pivot() as extra arguments.
+ * The PIVOT source query runs as text through SPI in sys.bbf_pivot(), so the
+ * T-SQL variables and parameters it uses become $1..$n there, and the
+ * variables themselves are passed to sys.bbf_pivot() as extra arguments.
  */
 
-/* Collect the distinct @name references of a raw tree, ignoring case. */
+/* The variables of a PIVOT source query, in the order of $1..$n */
+typedef struct pivot_params
+{
+	ParseState *pstate;			/* outer statement that knows the variables */
+	List	   *refs;			/* how the source query names each variable */
+	List	   *paramids;		/* the outer statement's paramid of each one */
+} pivot_params;
+
+/*
+ * Collect each distinct variable the raw source query refers to. A name is
+ * resolved the way the outer statement would resolve it, so a [@name] column
+ * that is not a variable is left alone.
+ */
 static bool
-pivot_collect_variable_refs(Node *node, List **colrefs)
+pivot_collect_params(Node *node, pivot_params *params)
 {
 	if (node == NULL)
 		return false;
@@ -6580,34 +6592,35 @@ pivot_collect_variable_refs(Node *node, List **colrefs)
 	if (IsA(node, ColumnRef))
 	{
 		ColumnRef  *cref = (ColumnRef *) node;
-		char	   *name;
-		ListCell   *lc;
+		ParseState *pstate = params->pstate;
+		Node	   *ref = NULL;
 
 		if (list_length(cref->fields) != 1 ||
-			!IsA(linitial(cref->fields), String))
+			!IsA(linitial(cref->fields), String) ||
+			strVal(linitial(cref->fields))[0] != '@')
 			return false;
 
-		name = strVal(linitial(cref->fields));
-		if (name[0] != '@')
-			return false;
+		if (pstate->p_pre_columnref_hook)
+			ref = pstate->p_pre_columnref_hook(pstate, cref);
+		if (ref == NULL && pstate->p_post_columnref_hook)
+			ref = pstate->p_post_columnref_hook(pstate, cref, NULL);
 
-		foreach(lc, *colrefs)
+		if (ref != NULL && IsA(ref, Param) &&
+			((Param *) ref)->paramkind == PARAM_EXTERN &&
+			!list_member_int(params->paramids, ((Param *) ref)->paramid))
 		{
-			ColumnRef  *seen = (ColumnRef *) lfirst(lc);
-
-			if (pg_strcasecmp(strVal(linitial(seen->fields)), name) == 0)
-				return false;
+			params->refs = lappend(params->refs, copyObject(cref));
+			params->paramids = lappend_int(params->paramids,
+										   ((Param *) ref)->paramid);
 		}
-		*colrefs = lappend(*colrefs, cref);
 		return false;
 	}
 
-	return raw_expression_tree_walker(node,
-									  pivot_collect_variable_refs,
-									  (void *) colrefs);
+	return raw_expression_tree_walker(node, pivot_collect_params,
+									  (void *) params);
 }
 
-/* Give a parse state the @name resolution hooks of the outer statement. */
+/* Give a parse state the variable resolution hooks of the outer statement. */
 static void
 pivot_src_parser_setup(ParseState *pstate, void *arg)
 {
@@ -6620,16 +6633,9 @@ pivot_src_parser_setup(ParseState *pstate, void *arg)
 	pstate->p_ref_hook_state = outer->p_ref_hook_state;
 }
 
-/* paramids[i] is the outer statement's paramid of $(i + 1) */
-typedef struct pivot_param_map
-{
-	int			nparams;
-	int		   *paramids;
-} pivot_param_map;
-
-/* Renumber the external parameters of an analyzed query to $1..$n. */
+/* Renumber the variables of the analyzed source query to $1..$n. */
 static Node *
-pivot_renumber_params_mutator(Node *node, pivot_param_map *map)
+pivot_renumber_params_mutator(Node *node, List *paramids)
 {
 	if (node == NULL)
 		return NULL;
@@ -6637,12 +6643,13 @@ pivot_renumber_params_mutator(Node *node, pivot_param_map *map)
 	if (IsA(node, Param) && ((Param *) node)->paramkind == PARAM_EXTERN)
 	{
 		Param	   *param = (Param *) copyObject(node);
+		ListCell   *lc;
 
-		for (int i = 0; i < map->nparams; i++)
+		foreach(lc, paramids)
 		{
-			if (map->paramids[i] == param->paramid)
+			if (lfirst_int(lc) == param->paramid)
 			{
-				param->paramid = i + 1;
+				param->paramid = foreach_current_index(lc) + 1;
 				return (Node *) param;
 			}
 		}
@@ -6653,29 +6660,27 @@ pivot_renumber_params_mutator(Node *node, pivot_param_map *map)
 	if (IsA(node, Query))
 		return (Node *) query_tree_mutator((Query *) node,
 										   pivot_renumber_params_mutator,
-										   (void *) map, 0);
+										   (void *) paramids, 0);
 
 	return expression_tree_mutator(node, pivot_renumber_params_mutator,
-								   (void *) map);
+								   (void *) paramids);
 }
 
 /*
- * Analyze the PIVOT source query with its @name references as $1..$n, and
- * return those references in *param_args. Each @name is resolved again in a
- * throwaway parse state to learn its paramid in the outer statement.
+ * Analyze the PIVOT source query and return in *param_args the variables it
+ * uses, which it refers to as $1..$n. A query that uses no variable is
+ * analyzed exactly as before variables were supported.
  */
 static Query *
 pivot_analyze_src_query(ParseState *pstate, RawStmt *rawstmt, List **param_args)
 {
-	List	   *colrefs = NIL;
+	pivot_params params = {pstate, NIL, NIL};
 	Query	   *query;
-	pivot_param_map map;
-	ListCell   *lc;
 
-	*param_args = NIL;
-	pivot_collect_variable_refs(rawstmt->stmt, &colrefs);
+	pivot_collect_params(rawstmt->stmt, &params);
+	*param_args = params.refs;
 
-	if (colrefs == NIL || pstate->p_pre_columnref_hook == NULL)
+	if (params.refs == NIL)
 		return parse_analyze_fixedparams(rawstmt,
 										 pstrdup(pstate->p_sourcetext),
 										 NULL, 0, NULL);
@@ -6683,33 +6688,8 @@ pivot_analyze_src_query(ParseState *pstate, RawStmt *rawstmt, List **param_args)
 	query = parse_analyze_withcb(rawstmt, pstrdup(pstate->p_sourcetext),
 								 pivot_src_parser_setup, (void *) pstate, NULL);
 
-	/* find out which parameter each @name became */
-	map.nparams = 0;
-	map.paramids = palloc(sizeof(int) * list_length(colrefs));
-	foreach(lc, colrefs)
-	{
-		ParseState *refstate = make_parsestate(NULL);
-		ColumnRef  *cref = copyObject(lfirst(lc));
-		Node	   *ref = NULL;
-
-		refstate->p_sourcetext = pstate->p_sourcetext;
-		pivot_src_parser_setup(refstate, pstate);
-		if (refstate->p_pre_columnref_hook)
-			ref = refstate->p_pre_columnref_hook(refstate, cref);
-		if (ref == NULL && refstate->p_post_columnref_hook)
-			ref = refstate->p_post_columnref_hook(refstate, cref, NULL);
-		free_parsestate(refstate);
-
-		/* a [@name] column of the source query is not a variable */
-		if (ref != NULL && IsA(ref, Param) &&
-			((Param *) ref)->paramkind == PARAM_EXTERN)
-		{
-			map.paramids[map.nparams++] = ((Param *) ref)->paramid;
-			*param_args = lappend(*param_args, copyObject(lfirst(lc)));
-		}
-	}
-
-	return (Query *) pivot_renumber_params_mutator((Node *) query, &map);
+	return (Query *) pivot_renumber_params_mutator((Node *) query,
+												   params.paramids);
 }
 
 static void 
