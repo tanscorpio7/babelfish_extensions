@@ -3847,7 +3847,10 @@ sp_rename_internal(PG_FUNCTION_ARGS)
 		 */
 		if (curr_relname == NULL &&
 			(strcmp(objtype, "TR") == 0 || strcmp(objtype, "TA") == 0 ||
-			 strcmp(objtype, "IX") == 0 || strcmp(objtype, "CO") == 0))
+			 strcmp(objtype, "IX") == 0 || strcmp(objtype, "CO") == 0 ||
+			 strcmp(objtype, "C") == 0 || strcmp(objtype, "D") == 0 ||
+			 strcmp(objtype, "F") == 0 || strcmp(objtype, "PK") == 0 ||
+			 strcmp(objtype, "UQ") == 0))
 			ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
 							errmsg("Procedure or function 'sp_rename' expects parameter '@curr_relname', which was not supplied.")));
 
@@ -3892,8 +3895,19 @@ sp_rename_internal(PG_FUNCTION_ARGS)
 			objtype_code = OBJECT_TRIGGER;
 			process_util_querystr = "(ALTER TRIGGER )";
 		}
-		else if (strcmp(objtype, "C") == 0 || strcmp(objtype, "D") == 0 || strcmp(objtype, "PK") == 0 ||
-				 strcmp(objtype, "UQ") == 0 || strcmp(objtype, "EC") == 0)
+		else if (strcmp(objtype, "C") == 0 || strcmp(objtype, "F") == 0 ||
+				 strcmp(objtype, "PK") == 0 || strcmp(objtype, "UQ") == 0)
+		{
+			objtype_code = OBJECT_TABCONSTRAINT;
+			process_util_querystr = "(ALTER TABLE )";
+		}
+		else if (strcmp(objtype, "D") == 0)
+		{
+			/* a DEFAULT's name is only a mapping row, kept below */
+			objtype_code = OBJECT_DEFAULT;
+			process_util_querystr = NULL;
+		}
+		else if (strcmp(objtype, "EC") == 0)
 		{
 			/* CONSTRAINT */
 			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
@@ -3920,7 +3934,39 @@ sp_rename_internal(PG_FUNCTION_ARGS)
 		/* Advance cmd counter to make the delete visible */
 		CommandCounterIncrement();
 
-		parsetree_list = gen_sp_rename_subcmds(obj_name, new_name, schema_name, objtype_code, curr_relname);
+		parsetree_list = NIL;
+		if (objtype_code == OBJECT_TABCONSTRAINT || objtype_code == OBJECT_DEFAULT)
+		{
+			/*
+			 * As in T-SQL, a name another constraint or DEFAULT of the table
+			 * uses is rejected; a DEFAULT's name is only a mapping row, so
+			 * RENAME CONSTRAINT would not see it. obj_name is the column of a
+			 * DEFAULT.
+			 */
+			char	   *physical_schema = get_physical_schema_from_logical(schema_name);
+			char	   *phys_rel = downcase_truncate_identifier(curr_relname, strlen(curr_relname), false);
+			char	   *old_key = downcase_truncate_identifier(obj_name, strlen(obj_name), false);
+			char	   *new_key = downcase_truncate_identifier(new_name, strlen(new_name), false);
+			Oid			relid = physical_schema ?
+				get_relname_relid(phys_rel, get_namespace_oid(physical_schema, false)) : InvalidOid;
+			char	   *holder = get_default_constraint_column(physical_schema, phys_rel, new_key);
+			bool		same = (objtype_code == OBJECT_DEFAULT) ?
+				(holder && strcmp(holder, old_key) == 0) : strcmp(old_key, new_key) == 0;
+
+			/* an ordinary index of the table has a mangled physical name */
+			if (!same && (holder || OidIsValid(get_relation_constraint_oid(relid, new_key, true)) ||
+						  ((strcmp(objtype, "PK") == 0 || strcmp(objtype, "UQ") == 0) &&
+						   OidIsValid(get_relname_relid(construct_unique_index_name(new_key, phys_rel),
+														get_rel_namespace(relid))))))
+				ereport(ERROR,
+						(errcode(ERRCODE_DUPLICATE_OBJECT),
+						 errmsg("Error: The new name '%s' is already in use as a %s name and would cause a duplicate that is not permitted.",
+								new_name, "OBJECT")));
+			if (objtype_code == OBJECT_TABCONSTRAINT && !same)
+				parsetree_list = gen_sp_rename_subcmds(obj_name, new_name, schema_name, objtype_code, curr_relname);
+		}
+		else
+			parsetree_list = gen_sp_rename_subcmds(obj_name, new_name, schema_name, objtype_code, curr_relname);
 
 		/* 5. run all commands */
 		foreach(parsetree_item, parsetree_list)
@@ -3962,30 +4008,66 @@ sp_rename_internal(PG_FUNCTION_ARGS)
 		 * and insert consistent; renaming to a shorter name still removes any
 		 * stale long-name row.
 		 */
-		if ((objtype_code == OBJECT_SEQUENCE || objtype_code == OBJECT_TYPE) &&
-			schema_name != NULL)
+		if ((objtype_code == OBJECT_SEQUENCE || objtype_code == OBJECT_TYPE ||
+			 objtype_code == OBJECT_TABCONSTRAINT) && schema_name != NULL)
 		{
-			BbfIdentMappingObjType	catalog_type = (objtype_code == OBJECT_SEQUENCE) ? BBF_IDENT_SEQUENCE : BBF_IDENT_TYPE;
+			BbfIdentMappingObjType	catalog_type = (objtype_code == OBJECT_SEQUENCE) ? BBF_IDENT_SEQUENCE :
+				(objtype_code == OBJECT_TYPE) ? BBF_IDENT_TYPE : BBF_IDENT_CONSTRAINT;
 			char	   *physical_schema = get_physical_schema_from_logical(schema_name);
+			/* constraint rows are kept per table */
+			char	   *parent = (objtype_code == OBJECT_TABCONSTRAINT) ?
+				downcase_truncate_identifier(curr_relname, strlen(curr_relname), false) : NULL;
 
 			if (physical_schema)
 			{
 				/* Remove the old entry (if the old name was long). */
 				char	   *old_truncated = downcase_truncate_identifier(obj_name, strlen(obj_name), false);
+				char	   *new_truncated = downcase_truncate_identifier(new_name, strlen(new_name), false);
+				bool		is_long = strlen(new_name) >= NAMEDATALEN;
 
-				delete_bbf_ident_mapping(old_truncated, physical_schema, catalog_type, NULL);
+				delete_bbf_ident_mapping(old_truncated, physical_schema, catalog_type, parent);
 				pfree(old_truncated);
 
 				/* Insert the new entry if the new name is long. */
-				if (strlen(new_name) >= NAMEDATALEN)
-				{
-					char	   *new_truncated = downcase_truncate_identifier(new_name, strlen(new_name), false);
+				if (is_long)
+					insert_bbf_ident_mapping(new_truncated, new_name, physical_schema, catalog_type, parent);
 
-					insert_bbf_ident_mapping(new_truncated, new_name, physical_schema, catalog_type, NULL);
-					pfree(new_truncated);
-				}
+				/*
+				 * As on CREATE, a PRIMARY KEY or UNIQUE index keeps only a long
+				 * name; a short one would make a table rename re-mangle it.
+				 */
+				if (strcmp(objtype, "PK") == 0 || strcmp(objtype, "UQ") == 0)
+					exec_add_original_index_name(new_truncated, physical_schema,
+												 is_long ? new_name : NULL);
+				pfree(new_truncated);
 				pfree(physical_schema);
 			}
+		}
+
+		/* a DEFAULT is named by its column's mapping row */
+		if (objtype_code == OBJECT_DEFAULT)
+		{
+			char	   *physical_schema = get_physical_schema_from_logical(schema_name);
+			char	   *phys_rel = downcase_truncate_identifier(curr_relname, strlen(curr_relname), false);
+			char	   *att = downcase_truncate_identifier(obj_name, strlen(obj_name), false);
+			Oid			relid;
+
+			if (physical_schema == NULL)
+				ereport(ERROR, (errcode(ERRCODE_UNDEFINED_SCHEMA),
+								errmsg("schema \"%s\" does not exist", schema_name)));
+
+			/* the owner check and lock of ALTER TABLE */
+			relid = RangeVarGetRelidExtended(makeRangeVar(physical_schema, phys_rel, -1),
+											 AccessExclusiveLock, 0,
+											 RangeVarCallbackOwnsRelation, NULL);
+			delete_bbf_ident_mapping(att, physical_schema, BBF_IDENT_DEFAULT, phys_rel);
+			CommandCounterIncrement();
+			store_default_constraint_name(relid, physical_schema, phys_rel, att,
+										  downcase_truncate_identifier(new_name, strlen(new_name), false),
+										  new_name);
+			pfree(phys_rel);
+			pfree(att);
+			pfree(physical_schema);
 		}
 		/*
 		 * BABEL-5052: a table's physical index names embed the table name
@@ -4356,6 +4438,9 @@ gen_sp_rename_subcmds(const char *objname, const char *newname, const char *sche
 		case OBJECT_TYPE:
 			appendStringInfo(&query, "ALTER TYPE dummy RENAME TO dummy; ");
 			break;
+		case OBJECT_TABCONSTRAINT:
+			appendStringInfo(&query, "ALTER TABLE dummy RENAME CONSTRAINT dummy TO dummy; ");
+			break;
 		default:
 			ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
@@ -4440,6 +4525,17 @@ gen_sp_rename_subcmds(const char *objname, const char *newname, const char *sche
 		objwargs->objname = list_make2(makeString(pstrdup(str_tolower(schemaname, strlen(schemaname), DEFAULT_COLLATION_OID))), 
 											makeString(downcase_truncate_identifier(objname, strlen(objname), false)));
 		orig_proc_funcname = pstrdup(newname);
+		renamestmt->subname = downcase_truncate_identifier(objname, strlen(objname), false);
+		renamestmt->newname = downcase_truncate_identifier(newname, strlen(newname), false);
+	}
+	else if (objtype == OBJECT_TABCONSTRAINT)
+	{
+		/*
+		 * RENAME CONSTRAINT also renames a PRIMARY KEY or UNIQUE index. The
+		 * utility hook maps the schema to its physical name.
+		 */
+		renamestmt->relation->schemaname = str_tolower(schemaname, strlen(schemaname), DEFAULT_COLLATION_OID);
+		renamestmt->relation->relname = downcase_truncate_identifier(curr_relname, strlen(curr_relname), false);
 		renamestmt->subname = downcase_truncate_identifier(objname, strlen(objname), false);
 		renamestmt->newname = downcase_truncate_identifier(newname, strlen(newname), false);
 	}

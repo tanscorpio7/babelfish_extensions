@@ -3421,7 +3421,13 @@ BEGIN
 						BEGIN
 							THROW 33557097, N'There is no object with the given @objname.', 1;
 						END
-					SET @currtype = 'IX';
+					-- as in T-SQL, a PRIMARY KEY or UNIQUE index is renamed with its constraint
+					SELECT @currtype = CASE con.contype WHEN 'p' THEN 'PK' ELSE 'UQ' END
+					FROM pg_catalog.pg_constraint con
+					WHERE con.conrelid = @relid AND con.contype IN ('p', 'u') AND @index_count = 0
+						AND con.conname = sys.babelfish_truncate_identifier(pg_catalog.lower(@subname));
+					IF @currtype IS NULL
+						SET @currtype = 'IX';
 				END
 			ELSE IF @objtype = 'USERDATATYPE'
 				BEGIN
@@ -3441,7 +3447,7 @@ BEGIN
 			ELSE IF @objtype = 'OBJECT'
 				BEGIN
 					DECLARE @count INT;
-					SELECT type INTO #tempTable FROM sys.objects o1 INNER JOIN sys.schemas s1 ON o1.schema_id = s1.schema_id 
+					SELECT type, object_id, parent_object_id INTO #tempTable FROM sys.objects o1 INNER JOIN sys.schemas s1 ON o1.schema_id = s1.schema_id 
 					WHERE s1.name = @schemaname AND (o1.name = @subname OR o1.object_id = OBJECT_ID(sys.babelfish_truncate_identifier(pg_catalog.lower(@schemaname)) + '.' + sys.babelfish_truncate_identifier(pg_catalog.lower(@subname))));
 					SELECT @count = COUNT(*) FROM #tempTable;
 
@@ -3487,6 +3493,14 @@ BEGIN
 						BEGIN
 							SELECT @currtype = type from #tempTable;
 						END
+					-- a constraint is renamed on its table, a DEFAULT through its column
+					IF @currtype IN ('C', 'D', 'F', 'PK', 'UQ')
+						SELECT @curr_relname = c.relname,
+							@subname = CASE WHEN t.type = 'D' THEN a.attname ELSE @subname END
+						FROM #tempTable t
+						INNER JOIN pg_catalog.pg_class c ON c.oid = t.parent_object_id
+						LEFT JOIN pg_catalog.pg_attrdef d ON t.type = 'D' AND d.oid = t.object_id
+						LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = d.adrelid AND a.attnum = d.adnum;
 					IF @currtype = 'TR' OR @currtype = 'TA'
 						BEGIN
 							DECLARE @physical_schema_name sys.nvarchar(776) = '';

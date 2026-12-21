@@ -2256,7 +2256,9 @@ exec_add_original_index_name(char *idxname, char *schemaname, char *original_nam
 	PlannedStmt *wrapper;
 	AlterTableStmt *atstmt;
 	AlterTableCmd *cmd_orig_name;
-	char *query_str = "ALTER INDEX dummy SET (dummy=dummy)";
+	/* a NULL original_name removes the stored name */
+	char *query_str = original_name ? "ALTER INDEX dummy SET (dummy=dummy)" :
+		"ALTER INDEX dummy RESET (dummy)";
 
 	parsetree_list = raw_parser(query_str, RAW_PARSE_DEFAULT);
 
@@ -2273,7 +2275,8 @@ exec_add_original_index_name(char *idxname, char *schemaname, char *original_nam
 	if (schemaname != NULL)
 		atstmt->relation->schemaname = schemaname;
 	cmd_orig_name = castNode(AlterTableCmd, linitial(atstmt->cmds));
-	cmd_orig_name->def = (Node *) list_make1(makeDefElem(pstrdup(ATTOPTION_BBF_ORIGINAL_TABLE_NAME), (Node *) makeString(pstrdup(original_name)), -1));
+	cmd_orig_name->def = (Node *) list_make1(makeDefElem(pstrdup(ATTOPTION_BBF_ORIGINAL_TABLE_NAME),
+														 original_name ? (Node *) makeString(pstrdup(original_name)) : NULL, -1));
 
 	/* Run the built query */
 	/* need to make a wrapper PlannedStmt */
