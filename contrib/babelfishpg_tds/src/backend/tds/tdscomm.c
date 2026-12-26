@@ -1169,11 +1169,23 @@ TdsAttnInterruptHook(void)
  * TdsAttentionArm - watch for an attention while the next request runs
  *
  * Called with the whole request read, so the stream is at a packet boundary.
- * Bulk load reads more client data while it runs, so it is not watched.
+ * Bulk load reads more client data while it runs, so it is not watched.  The
+ * further RPCs of one message are already read, so the watch started for the
+ * first one covers them all.
  */
 void
 TdsAttentionArm(int reqType)
 {
+	if (TdsAttnState != TDS_ATTN_IDLE)
+	{
+		/* A cancel dropped between two RPCs still applies to the next one */
+		if (TdsAttnState == TDS_ATTN_CANCEL)
+		{
+			QueryCancelPending = true;
+			InterruptPending = true;
+		}
+		return;
+	}
 	if (!tds_enable_attention_cancel || reqType == TDS_REQUEST_BULK_LOAD ||
 		reqType == TDS_REQUEST_ATTN || TdsLeftInPacket != 0 || !TdsDoProcessHeader)
 		return;
