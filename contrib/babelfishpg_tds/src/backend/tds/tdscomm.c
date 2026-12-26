@@ -60,6 +60,7 @@ enum
 };
 
 static volatile sig_atomic_t TdsAttnState = TDS_ATTN_IDLE;
+static int	TdsAttnSockFlags = -1;	/* socket file flags, -1 until set up */
 bbf_process_interrupts_hook_type prev_bbf_process_interrupts_hook = NULL;
 
 
@@ -1173,34 +1174,39 @@ TdsAttnInterruptHook(void)
 void
 TdsAttentionArm(int reqType)
 {
-	static bool owner_set = false;	/* SIGIO handler and socket owner */
-	int			flags;
-
 	if (!tds_enable_attention_cancel || reqType == TDS_REQUEST_BULK_LOAD ||
 		reqType == TDS_REQUEST_ATTN || TdsLeftInPacket != 0 || !TdsDoProcessHeader)
 		return;
 
-	/* The owner stays set on the socket, so set it once per connection. */
-	if (!owner_set)
+	/*
+	 * The handler, the owner and the file flags stay the same for the whole
+	 * connection, so set them up once.
+	 */
+	if (TdsAttnSockFlags < 0)
 	{
+		int			flags;
+
 		pqsignal(SIGIO, TdsAttnHandler);
-		if (fcntl(MyProcPort->sock, F_SETOWN, MyProcPid) < 0)
+		if (fcntl(MyProcPort->sock, F_SETOWN, MyProcPid) < 0 ||
+			(flags = fcntl(MyProcPort->sock, F_GETFL)) < 0)
 		{
 			elog(DEBUG1, "could not watch the TDS socket for an attention: %m");
 			return;
 		}
-		owner_set = true;
+		TdsAttnSockFlags = flags & ~O_ASYNC;
 	}
 
-	if ((flags = fcntl(MyProcPort->sock, F_GETFL)) < 0 ||
-		fcntl(MyProcPort->sock, F_SETFL, flags | O_ASYNC) < 0)
+	if (fcntl(MyProcPort->sock, F_SETFL, TdsAttnSockFlags | O_ASYNC) < 0)
 	{
 		elog(DEBUG1, "could not watch the TDS socket for an attention: %m");
 		return;
 	}
 	TdsAttnState = TDS_ATTN_WATCH;
 
-	/* Data already read, or sent before O_ASYNC was set, sends no SIGIO. */
+	/*
+	 * Data already read, or sent before O_ASYNC was set, sends no SIGIO.  The
+	 * check reads the socket only when the buffer holds no whole header.
+	 */
 	TdsAttnCheck();
 }
 
@@ -1224,13 +1230,10 @@ TdsAttentionCheckInterrupts(void)
 void
 TdsAttentionEnd(void)
 {
-	int			flags;
-
 	if (TdsAttnState == TDS_ATTN_IDLE)
 		return;
 	if (TdsAttnState == TDS_ATTN_CANCEL)
 		QueryCancelPending = false;
 	TdsAttnState = TDS_ATTN_IDLE;
-	if ((flags = fcntl(MyProcPort->sock, F_GETFL)) >= 0)
-		(void) fcntl(MyProcPort->sock, F_SETFL, flags & ~O_ASYNC);
+	(void) fcntl(MyProcPort->sock, F_SETFL, TdsAttnSockFlags);
 }
