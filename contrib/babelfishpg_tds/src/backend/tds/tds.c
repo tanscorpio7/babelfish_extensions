@@ -242,6 +242,10 @@ _PG_init(void)
 	next_ProcessUtility = ProcessUtility_hook;
 	ProcessUtility_hook = tdsutils_ProcessUtility;
 
+	/* Turns a client attention into a query cancel, see tdscomm.c */
+	prev_bbf_process_interrupts_hook = bbf_process_interrupts_hook;
+	bbf_process_interrupts_hook = TdsAttnInterruptHook;
+
 	inited = true;
 }
 
@@ -256,6 +260,7 @@ _PG_fini(void)
 	object_access_hook = next_object_access_hook;
 	ProcessUtility_hook = next_ProcessUtility;
 	shmem_request_hook = prev_shmem_request_hook;
+	bbf_process_interrupts_hook = prev_bbf_process_interrupts_hook;
 }
 
 static Size
