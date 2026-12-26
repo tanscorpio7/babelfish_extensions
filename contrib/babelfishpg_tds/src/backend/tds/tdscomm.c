@@ -48,14 +48,15 @@ MemoryContext TdsMemoryContext = NULL;
  * attention.  The attention stays in the buffer, so the next fetch reads and
  * answers it through the normal attention request.  Any other next packet,
  * or a read by the request itself, stops the watch for the rest of the
- * request.
+ * request.  When the next packet is already in the buffer at the start of a
+ * request, no watch is needed: an attention cancels at once, and a queued
+ * request means the running one is not watched.
  */
 enum
 {
 	TDS_ATTN_IDLE,				/* not watching; always so with the GUC off */
 	TDS_ATTN_WATCH,				/* SIGIO means data to check */
 	TDS_ATTN_CHECK,				/* SIGIO seen, hook checks the data */
-	TDS_ATTN_IGNORE,			/* next packet is not an attention */
 	TDS_ATTN_CANCEL				/* attention seen, we raised the cancel */
 };
 
@@ -210,7 +211,7 @@ TdsReadsocket(bool nowait)
 
 	/* Data the request reads is not an attention. */
 	if (!nowait && (TdsAttnState == TDS_ATTN_WATCH || TdsAttnState == TDS_ATTN_CHECK))
-		TdsAttnState = TDS_ATTN_IGNORE;
+		TdsAttentionEnd();
 
 	/* Blocking mode, except for the attention check */
 	SocketSetNonblocking(nowait);
@@ -1112,7 +1113,7 @@ TdsAttnCheck(void)
 		SocketSetNonblocking(false);
 		if (r == EOF)
 		{
-			TdsAttnState = TDS_ATTN_IGNORE;
+			TdsAttentionEnd();
 			ClientConnectionLost = true;
 			InterruptPending = true;
 			return;
@@ -1126,7 +1127,7 @@ TdsAttnCheck(void)
 		hdr[2] != 0 || hdr[3] != TDS_PACKET_HEADER_SIZE || QueryCancelPending)
 	{
 		/* Not an attention, or a cancel from elsewhere keeps its behavior */
-		TdsAttnState = TDS_ATTN_IGNORE;
+		TdsAttentionEnd();
 		return;
 	}
 	TdsAttnState = TDS_ATTN_CANCEL;
@@ -1191,6 +1192,22 @@ TdsAttentionArm(int reqType)
 		return;
 
 	/*
+	 * The client already sent the next packet.  An attention cancels now.
+	 * Anything else is a queued request, which the running one must not fail
+	 * on, so it is not watched.
+	 */
+	if (TdsRecvStart < TdsRecvEnd)
+	{
+		if (TdsRecvBuffer[TdsRecvStart] == TDS_ATTENTION && !QueryCancelPending)
+		{
+			TdsAttnState = TDS_ATTN_CANCEL;
+			QueryCancelPending = true;
+			InterruptPending = true;
+		}
+		return;
+	}
+
+	/*
 	 * The handler, the owner and the file flags stay the same for the whole
 	 * connection, so set them up once.
 	 */
@@ -1215,10 +1232,7 @@ TdsAttentionArm(int reqType)
 	}
 	TdsAttnState = TDS_ATTN_WATCH;
 
-	/*
-	 * Data already read, or sent before O_ASYNC was set, sends no SIGIO.  The
-	 * check reads the socket only when the buffer holds no whole header.
-	 */
+	/* Data sent before O_ASYNC was set sends no SIGIO */
 	TdsAttnCheck();
 }
 
@@ -1234,7 +1248,7 @@ TdsAttentionCheckInterrupts(void)
 }
 
 /*
- * TdsAttentionEnd - stop watching after the request; safe when not watching
+ * TdsAttentionEnd - stop watching; safe when not watching
  *
  * A cancel we raised that did not fire before the request ended is dropped;
  * the next fetch reads the attention and answers it.
@@ -1247,5 +1261,7 @@ TdsAttentionEnd(void)
 	if (TdsAttnState == TDS_ATTN_CANCEL)
 		QueryCancelPending = false;
 	TdsAttnState = TDS_ATTN_IDLE;
-	(void) fcntl(MyProcPort->sock, F_SETFL, TdsAttnSockFlags);
+	/* A cancel for an attention already in the buffer set no O_ASYNC */
+	if (TdsAttnSockFlags >= 0)
+		(void) fcntl(MyProcPort->sock, F_SETFL, TdsAttnSockFlags);
 }
