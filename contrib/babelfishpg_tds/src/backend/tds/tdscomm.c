@@ -17,13 +17,10 @@
 #include "postgres.h"
 
 #include <fcntl.h>
-#include <poll.h>
-#include <sys/socket.h>
 
 #include "libpq/libpq.h"
 #include "libpq/pqsignal.h"
 #include "storage/latch.h"
-#include "tcop/tcopprot.h"
 
 #include "miscadmin.h"			/* for MyProcPort */
 #include "access/xact.h"		/* for IsTransactionOrTransactionBlock() */
@@ -36,14 +33,7 @@
 #include "src/include/tds_debug.h"
 #include "src/include/tds_int.h"
 #include "src/include/faultinjection.h"
-#include "src/include/guc.h"
 #include "src/include/tds_request.h"
-
-#ifdef USE_SSL
-/* in tds-secure-openssl.c; tds_secure.h clashes with this file's names */
-extern int	Tds_be_tls_peek(Port *port, void *ptr, size_t len);
-extern int	Tds_be_tls_pending(Port *port);
-#endif
 
 /* Globals */
 MemoryContext TdsMemoryContext = NULL;
@@ -51,24 +41,26 @@ MemoryContext TdsMemoryContext = NULL;
 /*
  * Client attention while a request runs (babelfishpg_tds.enable_tds_attention_cancel).
  *
- * The socket is armed with O_ASYNC while the request runs, so the kernel
- * sends SIGIO when the client sends data.  The signal handler only sets a
- * flag.  The engine's bbf_process_interrupts_hook, installed only while the
- * socket is armed, then peeks at the next packet header outside signal
- * context (TLS needs OpenSSL) and cancels the query only for an attention.
- * The attention packet itself stays unread, so the next fetch answers it
- * with DONE_ATTN as before.  Once the request reads from the socket again,
- * or the next packet is not an attention, the handler ignores SIGIO for the
- * rest of the request instead of clearing O_ASYNC at each read.
+ * While a request runs, the socket has O_ASYNC set, so the kernel sends SIGIO
+ * when the client sends data.  The handler only moves the state to CHECK.
+ * bbf_process_interrupts_hook then reads what has arrived into the receive
+ * buffer, outside signal context, and cancels the query if it is an
+ * attention.  The attention stays in the buffer, so the next fetch reads and
+ * answers it through the normal attention request.  Any other next packet,
+ * or a read by the request itself, stops the watch for the rest of the
+ * request.
  */
-static bool TdsAttentionActive = false; /* watching the current request */
-static bool TdsAttentionCancel = false; /* we raised the current query cancel */
-static bool TdsAttnArmed = false;	/* O_ASYNC and hook set */
-static volatile sig_atomic_t TdsAttnWatching = false;	/* SIGIO means a check */
-static volatile sig_atomic_t TdsAttnCheckPending = false;
-static bool TdsAttnHandlerInstalled = false;
-static bool TdsAttnOwnerSet = false;	/* F_SETOWN done for this socket */
-static bbf_process_interrupts_hook_type TdsAttnPrevHook = NULL;
+enum
+{
+	TDS_ATTN_IDLE,				/* not watching; always so with the GUC off */
+	TDS_ATTN_WATCH,				/* SIGIO means data to check */
+	TDS_ATTN_CHECK,				/* SIGIO seen, hook checks the data */
+	TDS_ATTN_IGNORE,			/* next packet is not an attention */
+	TDS_ATTN_CANCEL				/* attention seen, we raised the cancel */
+};
+
+static volatile sig_atomic_t TdsAttnState = TDS_ATTN_IDLE;
+bbf_process_interrupts_hook_type prev_bbf_process_interrupts_hook = NULL;
 
 
 static uint32_t TdsBufferSize;
@@ -198,7 +190,7 @@ SocketSetNonblocking(bool nonblocking)
  * --------------------------------
  */
 static int
-TdsReadsocket(void)
+TdsReadsocket(bool nowait)
 {
 	TdsErrorContext->err_text = "Reading data from socket";
 	if (TdsRecvStart > 0)
@@ -215,15 +207,12 @@ TdsReadsocket(void)
 			TdsRecvStart = TdsRecvEnd = 0;
 	}
 
-	/* Data read now belongs to this request, not to an attention. */
-	if (TdsAttentionActive)
-	{
-		TdsAttnWatching = false;
-		TdsAttnCheckPending = false;
-	}
+	/* Data the request reads is not an attention. */
+	if (!nowait && (TdsAttnState == TDS_ATTN_WATCH || TdsAttnState == TDS_ATTN_CHECK))
+		TdsAttnState = TDS_ATTN_IGNORE;
 
-	/* Ensure that we're in blocking mode */
-	SocketSetNonblocking(false);
+	/* Blocking mode, except for the attention check */
+	SocketSetNonblocking(nowait);
 
 	/* Can fill buffer from TdsRecvStart and upwards */
 	for (;;)
@@ -237,6 +226,8 @@ TdsReadsocket(void)
 		{
 			if (errno == EINTR)
 				continue;		/* Ok if interrupted */
+			if (nowait && (errno == EWOULDBLOCK || errno == EAGAIN))
+				return 0;		/* nothing to read yet */
 
 			/*
 			 * Careful: an ereport() that tries to write to the client would
@@ -286,7 +277,7 @@ TdsProcessHeader(void)
 	/* Get atleast header worth of data */
 	while (TdsRecvEnd - TdsRecvStart < TDS_PACKET_HEADER_SIZE)
 	{
-		if (TdsReadsocket())
+		if (TdsReadsocket(false))
 			return EOF;
 	}
 	/* Message type */
@@ -340,7 +331,7 @@ TdsRecvbuf(void)
 	/* No more data in the buffer to read */
 	if (TdsRecvStart == TdsRecvEnd)
 	{
-		if (TdsReadsocket())
+		if (TdsReadsocket(false))
 			return EOF;
 		if (TdsLeftInPacket == 0)
 		{
@@ -355,7 +346,7 @@ TdsRecvbuf(void)
 			 */
 			if ((TdsRecvStart == TdsRecvEnd) && (TdsLeftInPacket > 0))
 			{
-				if (TdsReadsocket())
+				if (TdsReadsocket(false))
 					return EOF;
 			}
 		}
@@ -1103,89 +1094,74 @@ TdsGetRecvPacketEomStatus(void)
 	return TdsRecvPacketStatus & TDS_PACKET_HEADER_STATUS_EOM;
 }
 
-/* Is this 8-byte packet header a whole attention packet? */
-static inline bool
-TdsIsAttentionHeader(const unsigned char *hdr)
-{
-	return hdr[0] == TDS_ATTENTION &&
-		(hdr[1] & TDS_PACKET_HEADER_STATUS_EOM) &&
-		hdr[2] == 0 && hdr[3] == TDS_PACKET_HEADER_SIZE;
-}
-
 /*
- * Cancel the running query at the next CHECK_FOR_INTERRUPTS().  A cancel
- * already pending from another source keeps its own behavior.
- */
-static void
-TdsAttnRaise(void)
-{
-	if (QueryCancelPending)
-		return;
-	TdsAttentionCancel = true;
-	QueryCancelPending = true;
-	InterruptPending = true;
-}
-
-/*
- * Peek at the next packet header without consuming it.  An attention cancels
- * the query; another request runs after this one, so stop watching.  End of
- * stream means the client is gone.
+ * Read what the client has sent so far without waiting.  If the next packet
+ * is a whole attention, cancel the query; if it is anything else, stop
+ * watching.  End of stream or a read error means the client is gone.
  */
 static void
 TdsAttnCheck(void)
 {
-	unsigned char hdr[TDS_PACKET_HEADER_SIZE];
-	ssize_t		n;
+	const unsigned char *hdr;
 
-#ifdef USE_SSL
-	if (MyProcPort->ssl_in_use)
-		n = Tds_be_tls_peek(MyProcPort, hdr, sizeof(hdr));
-	else
-#endif
+	if (TdsRecvEnd - TdsRecvStart < TDS_PACKET_HEADER_SIZE)
 	{
-		n = recv(MyProcPort->sock, hdr, sizeof(hdr), MSG_PEEK | MSG_DONTWAIT);
-		if (n == 0)
-			n = -1;
-		else if (n < 0)
-			n = 0;
+		int			r = TdsReadsocket(true);
+
+		SocketSetNonblocking(false);
+		if (r == EOF)
+		{
+			TdsAttnState = TDS_ATTN_IGNORE;
+			ClientConnectionLost = true;
+			InterruptPending = true;
+			return;
+		}
+		if (TdsRecvEnd - TdsRecvStart < TDS_PACKET_HEADER_SIZE)
+			return;				/* wait for the rest of the header */
 	}
 
-	if (n < 0)
+	hdr = (const unsigned char *) TdsRecvBuffer + TdsRecvStart;
+	if (hdr[0] != TDS_ATTENTION || !(hdr[1] & TDS_PACKET_HEADER_STATUS_EOM) ||
+		hdr[2] != 0 || hdr[3] != TDS_PACKET_HEADER_SIZE || QueryCancelPending)
 	{
-		ClientConnectionLost = true;
-		InterruptPending = true;
+		/* Not an attention, or a cancel from elsewhere keeps its behavior */
+		TdsAttnState = TDS_ATTN_IGNORE;
+		return;
 	}
-	else if (n == TDS_PACKET_HEADER_SIZE)
-	{
-		if (TdsIsAttentionHeader(hdr))
-			TdsAttnRaise();
-		else
-			TdsAttnWatching = false;
-	}
+	TdsAttnState = TDS_ATTN_CANCEL;
+	QueryCancelPending = true;
+	InterruptPending = true;
 }
 
 static void
 TdsAttnHandler(SIGNAL_ARGS)
 {
-	if (!TdsAttnWatching)
+	if (TdsAttnState != TDS_ATTN_WATCH)
 		return;
-	TdsAttnCheckPending = true;
+	TdsAttnState = TDS_ATTN_CHECK;
 	InterruptPending = true;
 	SetLatch(MyLatch);
 }
 
-/* bbf_process_interrupts_hook, set only while the socket is armed */
-static void
+/*
+ * bbf_process_interrupts_hook, installed once in _PG_init().  Does nothing
+ * unless a SIGIO arrived while watching a request, which needs the GUC on.
+ */
+void
 TdsAttnInterruptHook(void)
 {
-	if (TdsAttnCheckPending)
+	if (TdsAttnState == TDS_ATTN_CHECK)
 	{
-		TdsAttnCheckPending = false;
-		if (TdsAttnWatching && !TdsAttentionCancel)
-			TdsAttnCheck();
+		int			save_errno = errno;
+		char	   *save_err_text = TdsErrorContext->err_text;
+
+		TdsAttnState = TDS_ATTN_WATCH;
+		TdsAttnCheck();
+		TdsErrorContext->err_text = save_err_text;
+		errno = save_errno;
 	}
-	if (TdsAttnPrevHook)
-		TdsAttnPrevHook();
+	if (prev_bbf_process_interrupts_hook)
+		prev_bbf_process_interrupts_hook();
 }
 
 /*
@@ -1197,40 +1173,23 @@ TdsAttnInterruptHook(void)
 void
 TdsAttentionArm(int reqType)
 {
+	static bool owner_set = false;	/* SIGIO handler and socket owner */
 	int			flags;
-	struct pollfd pfd;
 
 	if (!tds_enable_attention_cancel || reqType == TDS_REQUEST_BULK_LOAD ||
-		reqType == TDS_REQUEST_ATTN || MyProcPort == NULL || TdsLeftInPacket != 0)
+		reqType == TDS_REQUEST_ATTN || TdsLeftInPacket != 0 || !TdsDoProcessHeader)
 		return;
-	TdsAttentionActive = true;
-
-	/* Bytes already read past this request start with the next header. */
-	if (TdsRecvStart < TdsRecvEnd)
-	{
-		if (TdsRecvEnd - TdsRecvStart >= TDS_PACKET_HEADER_SIZE &&
-			TdsIsAttentionHeader((unsigned char *) TdsRecvBuffer + TdsRecvStart))
-			TdsAttnRaise();
-		return;
-	}
-	if (!TdsDoProcessHeader)
-		return;
-
-	if (!TdsAttnHandlerInstalled)
-	{
-		pqsignal(SIGIO, TdsAttnHandler);
-		TdsAttnHandlerInstalled = true;
-	}
 
 	/* The owner stays set on the socket, so set it once per connection. */
-	if (!TdsAttnOwnerSet)
+	if (!owner_set)
 	{
+		pqsignal(SIGIO, TdsAttnHandler);
 		if (fcntl(MyProcPort->sock, F_SETOWN, MyProcPid) < 0)
 		{
 			elog(DEBUG1, "could not watch the TDS socket for an attention: %m");
 			return;
 		}
-		TdsAttnOwnerSet = true;
+		owner_set = true;
 	}
 
 	if ((flags = fcntl(MyProcPort->sock, F_GETFL)) < 0 ||
@@ -1239,21 +1198,10 @@ TdsAttentionArm(int reqType)
 		elog(DEBUG1, "could not watch the TDS socket for an attention: %m");
 		return;
 	}
-	TdsAttnPrevHook = bbf_process_interrupts_hook;
-	bbf_process_interrupts_hook = TdsAttnInterruptHook;
-	TdsAttnArmed = true;
-	TdsAttnWatching = true;
+	TdsAttnState = TDS_ATTN_WATCH;
 
-	/* Data that arrived before O_ASYNC was set sends no SIGIO. */
-	pfd.fd = MyProcPort->sock;
-	pfd.events = POLLIN;
-	pfd.revents = 0;
-	if (
-#ifdef USE_SSL
-		(MyProcPort->ssl_in_use && Tds_be_tls_pending(MyProcPort) > 0) ||
-#endif
-		poll(&pfd, 1, 0) > 0)
-		TdsAttnCheck();
+	/* Data already read, or sent before O_ASYNC was set, sends no SIGIO. */
+	TdsAttnCheck();
 }
 
 /*
@@ -1263,7 +1211,7 @@ TdsAttentionArm(int reqType)
 void
 TdsAttentionCheckInterrupts(void)
 {
-	if (TdsAttentionActive)
+	if (TdsAttnState != TDS_ATTN_IDLE)
 		CHECK_FOR_INTERRUPTS();
 }
 
@@ -1278,21 +1226,11 @@ TdsAttentionEnd(void)
 {
 	int			flags;
 
-	if (!TdsAttentionActive)
+	if (TdsAttnState == TDS_ATTN_IDLE)
 		return;
-	TdsAttentionActive = false;
-	TdsAttnWatching = false;
-	TdsAttnCheckPending = false;
-	if (TdsAttnArmed)
-	{
-		TdsAttnArmed = false;
-		bbf_process_interrupts_hook = TdsAttnPrevHook;
-		if ((flags = fcntl(MyProcPort->sock, F_GETFL)) >= 0)
-			(void) fcntl(MyProcPort->sock, F_SETFL, flags & ~O_ASYNC);
-	}
-	if (TdsAttentionCancel)
-	{
+	if (TdsAttnState == TDS_ATTN_CANCEL)
 		QueryCancelPending = false;
-		TdsAttentionCancel = false;
-	}
+	TdsAttnState = TDS_ATTN_IDLE;
+	if ((flags = fcntl(MyProcPort->sock, F_GETFL)) >= 0)
+		(void) fcntl(MyProcPort->sock, F_SETFL, flags & ~O_ASYNC);
 }

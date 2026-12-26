@@ -27,6 +27,7 @@
 #include "parser/parse_node.h"
 #include "nodes/params.h"
 #include "tcop/dest.h"
+#include "tcop/tcopprot.h"
 #include "tcop/utility.h"
 #include "utils/memutils.h"
 #include "utils/numeric.h"
@@ -297,6 +298,8 @@ extern bool TdsGetRecvPacketEomStatus(void);
 extern void TdsAttentionArm(int reqType);
 extern void TdsAttentionEnd(void);
 extern void TdsAttentionCheckInterrupts(void);
+extern void TdsAttnInterruptHook(void);
+extern bbf_process_interrupts_hook_type prev_bbf_process_interrupts_hook;
 
 /* Functions in backend/tds/tdslogin.c */
 extern void TdsSetBufferSize(uint32_t newSize);
